@@ -831,9 +831,6 @@ impl Session {
                 rebuild,
             }))
         };
-        if dry_run {
-            return closed("a dry run goes the full way", false);
-        }
         if !selection.copies.is_empty() {
             return closed(
                 "copies kept here by `cairn exclude` are found by inode, which needs the whole tree",
@@ -842,6 +839,15 @@ impl Session {
         }
         // A first sync has nothing to rebuild from.
         let rebuild = root.state.has_base()?;
+        // What the state says, judged afresh as the daily check judges it, and not what the ledger
+        // kept vouches for: without holding the whole tree, which on a big one is more memory than
+        // the machine has to spare.
+        if dry_run {
+            return closed(
+                "a dry run judges by the state, not by the ledger kept",
+                rebuild,
+            );
+        }
         let Some(text) = root.state.ledger_anchor()? else {
             return closed(
                 "no full sync has agreed with the server since this build first ran here",

@@ -1025,6 +1025,31 @@ impl State {
         Ok(Self { conn, migrated })
     }
 
+    /// From here on SQLite refuses every write on this connection, as on one opened to read: a dry
+    /// run's, which changes nothing whichever way it goes, so that a write it should not make fails
+    /// instead of happening.
+    pub fn refuse_writes(&self) -> Result<()> {
+        self.conn.pragma_update(None, "query_only", true)?;
+        Ok(())
+    }
+
+    /// The one write a dry run makes, of what it read: its scan's rows and the manifests it worked
+    /// out, so that the sync after it reads none of those files again (a join after a dry run on a
+    /// tree of 178 GiB, an hour on an HDD). Whatever else it would write is still refused.
+    pub fn keep_reads<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let refusing: bool = self
+            .conn
+            .pragma_query_value(None, "query_only", |r| r.get(0))?;
+        if refusing {
+            self.conn.pragma_update(None, "query_only", false)?;
+        }
+        let out = f(self);
+        if refusing {
+            self.conn.pragma_update(None, "query_only", true)?;
+        }
+        out
+    }
+
     /// Opened only to read, beside the sync that holds the root's lock and writes it, in this process
     /// or another: nothing is made or moved, so a state of another layout is refused rather than
     /// migrated, and SQLite refuses any write on this connection.

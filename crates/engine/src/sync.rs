@@ -1184,7 +1184,7 @@ fn update_rows(
 ) -> Result<()> {
     let changed = rows_after_scan(rows, identified, base);
     let list: Vec<(ObjectId, &Row)> = changed.iter().map(|id| (*id, &rows[id])).collect();
-    root.state.store_rows(&list, &[])
+    root.state.keep_reads(|s| s.store_rows(&list, &[]))
 }
 
 /// What a scan says of each row it found: its fingerprint, content and metadata, and that what it was
@@ -1671,6 +1671,9 @@ fn sync_once(path: &Path, opts: &SyncOptions) -> Result<SyncReport> {
         }
     };
     report.migrated = root.state.migrated().map(|m| m.to_string());
+    if opts.dry_run {
+        root.state.refuse_writes()?;
+    }
     let client = Client::new(&root.config, Retries::Sync)?;
     report.followed = follow_rename(&mut root, &client);
     let retried = client.retried();
@@ -1908,6 +1911,7 @@ fn sync_full(
         let mut again = false;
         while let Some(s) = session.as_mut() {
             let first = report.rounds == 1
+                && !opts.dry_run
                 && (crate::steady::oracle() || root.state.generation()? == generation);
             let why = match incremental_head(
                 &mut root,
@@ -1923,7 +1927,7 @@ fn sync_full(
                 first,
                 (check, again),
                 (scope.as_ref(), &widened),
-                (read_only, opts.allow_mass_delete),
+                (read_only, opts.allow_mass_delete, opts.dry_run),
             )? {
                 Ok(r) => {
                     part = Some(r);
@@ -2090,7 +2094,8 @@ fn sync_full(
                 .iter()
                 .map(|path| crate::scan::display_path(path))
                 .collect();
-            root.state.put_manifests(&scanned.new_manifests)?;
+            root.state
+                .keep_reads(|s| s.put_manifests(&scanned.new_manifests))?;
             unstable = scanned.unstable;
             report.skips = scanned.skips.clone();
             report
@@ -2793,7 +2798,7 @@ fn incremental_head(
     first: bool,
     (check, again): (bool, bool),
     (scope, widened): (Option<&crate::scope::Source>, &crate::scope::Folders),
-    (read_only, allow_mass_delete): (bool, bool),
+    (read_only, allow_mass_delete, dry_run): (bool, bool, bool),
 ) -> Result<std::result::Result<Ready, Declined>> {
     use crate::incr::{self, Before};
     // The state as the full sync would read it, for the oracle, before this round writes anything.
@@ -2968,7 +2973,7 @@ fn incremental_head(
             (sieve, keep_all, first && scoped.is_none()),
             None,
             accounts,
-            true,
+            !dry_run,
             &|path, st| selection.leaves_out_roughly(path, st),
             date,
             &mut report.events,
@@ -3075,7 +3080,8 @@ fn incremental_head(
         .iter()
         .map(|path| crate::scan::display_path(path))
         .collect();
-    root.state.put_manifests(&scanned.new_manifests)?;
+    root.state
+        .keep_reads(|s| s.put_manifests(&scanned.new_manifests))?;
     released.extend(scanned.new_manifests.iter().map(|(h, _)| *h));
     let unstable = scanned.unstable;
 
@@ -3262,7 +3268,7 @@ fn incremental_head(
         // In a tree still moving, what was seen was seen, and only what was not is asked again.
         let mut settled: Option<Settled> = None;
         if !arriving.is_empty() {
-            let holds = what_arrives_here(root, accounts, &arriving, &identified, false)?;
+            let holds = what_arrives_here(root, accounts, &arriving, &identified, dry_run)?;
             let (changed, answered) =
                 settle_arriving(&identified, &arriving, &holds, &view.base, &mut rows);
             settled = Some((
@@ -3290,6 +3296,7 @@ fn incremental_head(
             return Ok(Err(Declined::Rebuild(why)));
         }
         let mut changed = rows_after_scan(&mut rows, &identified, &view.base);
+        let read = changed.clone();
         view.settle(&rows);
         let vanished = check_vanished(
             &view.base,
@@ -3408,7 +3415,7 @@ fn incremental_head(
                     ids,
                     &host,
                     date,
-                    (read_only, allow_mass_delete),
+                    (read_only, allow_mass_delete, dry_run),
                 )?;
                 // What the round made new is its own as much as what it loaded.
                 let held: BTreeSet<ObjectId> = reach
@@ -3449,14 +3456,17 @@ fn incremental_head(
             None => None,
         };
 
-        // Decided, and within what was loaded for it: written as the full sync writes it.
+        // Decided, and within what was loaded for it: written as the full sync writes it, but for
+        // a dry run, which writes nothing.
         if unheld_changed {
             *selection = sel;
-            selection.store(root)?;
+            if !dry_run {
+                selection.store(root)?;
+            }
         }
         {
             let list: Vec<(ObjectId, &Row)> = viewed.iter().map(|(id, r)| (*id, r)).collect();
-            if !(list.is_empty() && view.purge.is_empty()) {
+            if !dry_run && !(list.is_empty() && view.purge.is_empty()) {
                 root.state.store_rows(&list, &view.purge)?;
             }
         }
@@ -3474,13 +3484,17 @@ fn incremental_head(
         let retryable = report.skips.iter().any(|s| s.kind.retryable()) || unstable;
         if let Some((list, marks)) = &settled {
             let list: Vec<(ObjectId, &Row)> = list.iter().map(|(id, r)| (*id, r)).collect();
-            root.state.store_rows_dropping(&list, marks)?;
+            if !dry_run {
+                root.state.store_rows_dropping(&list, marks)?;
+            }
             hit("sync.arrivals_settled");
         }
-        {
-            let list: Vec<(ObjectId, &Row)> = changed.iter().map(|id| (*id, &rows[id])).collect();
-            root.state.store_rows(&list, &[])?;
-        }
+        // A dry run keeps what its scan read, as the full sync's does, and nothing it decided.
+        let list: Vec<(ObjectId, &Row)> = match dry_run {
+            false => changed.iter().map(|id| (*id, &rows[id])).collect(),
+            true => read.iter().map(|id| (*id, &rows[id])).collect(),
+        };
+        root.state.keep_reads(|s| s.store_rows(&list, &[]))?;
         hit("sync.identified");
         report.skips.extend(twins);
         for line in read_only_lines {
@@ -3554,7 +3568,7 @@ fn oracle_full(
     ids: crate::incr::Ids,
     host: &str,
     date: &str,
-    (read_only, allow_mass_delete): (bool, bool),
+    (read_only, allow_mass_delete, dry_run): (bool, bool, bool),
 ) -> Result<OracleFull> {
     let mut remote = base.clone();
     for op in journal {
@@ -3628,7 +3642,7 @@ fn oracle_full(
         &|n| ids.of_scanned(n),
     );
     if !arriving.is_empty() {
-        let holds = what_arrives_here(root, accounts, &arriving, &identified, false)?;
+        let holds = what_arrives_here(root, accounts, &arriving, &identified, dry_run)?;
         let (_, answered) = settle_arriving(&identified, &arriving, &holds, &view.base, &mut rows);
         for id in &answered {
             arriving.remove(id);

@@ -818,24 +818,37 @@ pub struct ExcludedPaths {
 }
 
 /// The paths on the server that are excluded by identity as they are now, and the copies left here.
+/// The server's tree only for the one, the rows only for the other: each is the whole tree, which
+/// `cairn status` on a root with nothing excluded so held for nothing, 2.7 GB at 868,000 entries.
 pub fn excluded_paths(root: &Root) -> Result<ExcludedPaths> {
-    let tree = remote_tree(root)?;
     let excluded = load_excluded(root)?;
-    let rows = root.state.load_rows()?;
-    let on_server = excluded
-        .objects
+    let on_server = match excluded.objects.is_empty() {
+        true => Vec::new(),
+        false => {
+            let tree = remote_tree(root)?;
+            excluded
+                .objects
+                .into_iter()
+                .filter_map(|id| {
+                    let link = tree.get_live(id)?.links.iter().next()?;
+                    tree.path_of_link(link)
+                })
+                .collect()
+        }
+    };
+    let copies: Vec<_> = excluded
+        .copies
         .into_iter()
-        .filter_map(|id| {
-            let link = tree.get_live(id)?.links.iter().next()?;
-            tree.path_of_link(link)
-        })
+        .filter(|c| !c.path.is_empty())
         .collect();
+    let rows = match copies.is_empty() {
+        true => BTreeMap::new(),
+        false => root.state.load_rows()?,
+    };
     Ok(ExcludedPaths {
         on_server,
-        copies: excluded
-            .copies
+        copies: copies
             .into_iter()
-            .filter(|c| !c.path.is_empty())
             .map(|c| {
                 let there =
                     stat_here(root, &c.path).is_some_and(|st| c.is(&st) || !is_known(&rows, &st));

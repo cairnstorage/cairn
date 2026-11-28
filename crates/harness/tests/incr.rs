@@ -150,6 +150,145 @@ fn whole(run: &Run, why: &str) {
     );
 }
 
+/// Every row of every table of a device's state but what a dry run keeps of what it read: the rows
+/// (`objects.row`, and an object with a row alone, new here), the manifests, and what writing a row
+/// does, its object marked dirty for the next sync and the generation counted up. To tell whether it
+/// wrote anything else.
+fn state_rows(d: &Device) -> Vec<String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        d.path(".cairn/state.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut out = Vec::new();
+    for t in tables
+        .into_iter()
+        .filter(|t| t != "manifests" && t != "dirty")
+    {
+        let query = match t.as_str() {
+            "objects" => "SELECT object, node FROM objects WHERE node IS NOT NULL".to_string(),
+            "kv" => "SELECT * FROM kv WHERE key != 'generation'".to_string(),
+            _ => format!("SELECT * FROM \"{t}\""),
+        };
+        let mut st = conn.prepare(&query).unwrap();
+        let n = st.column_count();
+        let rows = st
+            .query_map([], |r| {
+                (0..n)
+                    .map(|i| {
+                        r.get::<_, rusqlite::types::Value>(i)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap();
+        for row in rows {
+            out.push(format!("{t}: {}", row.unwrap().join(" ")));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// What a dry run says, but for the way it went and the daemon's lines.
+fn said(run: &Run) -> Vec<String> {
+    run.stdout
+        .lines()
+        .filter(|l| !l.starts_with("looked at ") && !l.starts_with("daemon:"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// What two dry runs said, each in order, the objects either made up for something new (a conflict
+/// copy's, drawn afresh by each run) called `new`.
+fn said_alike(a: &Run, b: &Run) -> (Vec<String>, Vec<String>) {
+    let ids = |lines: &[String]| -> std::collections::BTreeSet<String> {
+        lines
+            .iter()
+            .flat_map(|l| {
+                l.match_indices("object: ")
+                    .map(move |(i, _)| l[i + 8..].chars().take(8).collect())
+            })
+            .collect()
+    };
+    let (a, b) = (said(a), said(b));
+    let (in_a, in_b) = (ids(&a), ids(&b));
+    let alike = |lines: Vec<String>, other: &std::collections::BTreeSet<String>| {
+        let mut out: Vec<String> = lines
+            .into_iter()
+            .map(|mut l| {
+                for id in in_a
+                    .symmetric_difference(&in_b)
+                    .filter(|id| !other.contains(*id))
+                {
+                    l = l.replace(&format!("object: {id}"), "object: new");
+                }
+                l
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    (alike(a, &in_b), alike(b, &in_a))
+}
+
+/// A dry run, `cairn status` among them, judges by the state as the daily check does, the ledger
+/// rebuilt from it, and does not hold the whole tree, which on a tree of 900,000 entries came to more
+/// than 10 GB. It says what the full way says, and writes nothing but what it read, its state refusing
+/// any other write.
+#[test]
+fn a_dry_run_judges_by_the_state_says_what_the_full_way_says_and_keeps_only_what_it_read() {
+    let (_sb, _s, a, b) = started("incr-dry-run");
+    // From the other device, for this one to take: a change, a new file, and one side of a conflict.
+    b.write("fill/5", "from b");
+    b.write("from-b", "new on b");
+    b.write("fill/7", "b's");
+    b.synced();
+    // Here: an edit, a new file, a delete, a folder moved, the other side of the conflict, and what a
+    // new rule leaves out.
+    a.write("d/f2", "edited here");
+    a.write("new/n1", "new here");
+    std::fs::remove_file(a.path("fill/3")).unwrap();
+    std::fs::rename(a.path("d/e"), a.path("d/e2")).unwrap();
+    a.write("fill/7", "a's");
+    std::fs::write(a.path(".cairn/ignore"), "skip/\n").unwrap();
+    a.write("skip/x", "left out");
+    let tree = Picture::of(&a.root);
+    let state = state_rows(&a);
+    let run = a.cairn(&["status"]);
+    rebuilt(&run, "a dry run judges by the state");
+    let full = a.cairn_env(&["status"], &[("CAIRN_FP_INCR", "0")]);
+    assert!(full.ok(), "{}", full.text());
+    let (here, there) = said_alike(&run, &full);
+    assert_eq!(here, there, "{}\n---\n{}", run.text(), full.text());
+    for side in ["local: ", "server: ", "not synced, by .cairn/ignore"] {
+        assert!(
+            said(&run).iter().any(|l| l.starts_with(side)),
+            "nothing said that starts {side:?}: {}",
+            run.text()
+        );
+    }
+    assert_eq!(
+        state_rows(&a),
+        state,
+        "a dry run wrote to the state more than what it read"
+    );
+    assert_eq!(Picture::of(&a.root), tree, "a dry run changed the tree");
+    // And the sync it foretold; what the rule leaves out stays on this device alone.
+    a.synced();
+    b.synced();
+    a.synced();
+    std::fs::remove_dir_all(a.path("skip")).unwrap();
+    converge(&[&a, &b]);
+}
+
 #[test]
 fn a_change_goes_the_incremental_way_on_both_devices() {
     let (_sb, _s, a, b) = started("incr-basic");
@@ -1035,7 +1174,7 @@ fn where_the_ledger_cannot_vouch_it_is_rebuilt_or_the_whole_tree_taken() {
     // A dry run.
     a.write("d/f2", "edited");
     let run = a.cairn(&["sync", "--dry-run"]);
-    whole(&run, "a dry run");
+    rebuilt(&run, "a dry run judges by the state");
     incremental(&a);
     // Too much at once for what the tree is.
     a.write("f1", "edited");

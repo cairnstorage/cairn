@@ -239,42 +239,42 @@ deleted, what goes with one moved or excluded), with rules the whole of a folder
 was out of view at the last agreement. An object rewritten in place, at the one entry, inode and kind it had,
 takes no name, so its folders are not opened for it while no conflict copy can come of it: while the journal
 names it in updates alone if at all, and then only while it is as it was here or as this sync pushed or
-brought it. The round runs the full sync's own identification, merge, apply,
-push and finalize on those alone: the trees, rows and scan it gives them hold nothing else, and what they
-leave out is the same on every side. Any decision about an object loaded only as a neighbour means the set
-was too small: it is widened and decided again, and nothing is written before that settles. An agreeing
-round writes the ledger for what it held, a full one writes it whole. With no ledger from a sync of this
-build, configuration, rules and selection, or with a mark or queued commit from a run that did not finish,
-the ledger is rebuilt from the state instead, said in the sync's output and the daemon's log: a scan given
-every row, then one pass over the base and the rows in object order, puts for each object the entry a full
-finalize that decided nothing would write, where a full sync would find it settled (its row read whole, not
-racy, nothing on its way, the metadata the base was agreed at, held at the base's entries, and the scan
-finding it as the object its inode says, at those entries, as its row has it; or with no row, out of view
-here), and takes everything else as written since. The round then runs as on a ledger kept, and its finalize
-writes the ledger whole. A round on a ledger kept that finds one inode at two places in the scan, as when
-something moves while it walks, or that identification takes a folder for another object than its inode
-says, goes again on a fresh scan and the ledger rebuilt. The full sync runs instead, said too, on a first
-sync, with no base to rebuild from; on a dry run; with copies kept by `cairn exclude` found by inode; with
-a leftover of a run that did not finish; when the journal's operations besides notes, the set or what a
-rebuild finds unsettled comes to more than a quarter of the tree, the set counting only what the state holds something of, so not the
-ID a join's adoption leaves behind for each file it took in; when the journal does not replay on the part
-loaded; when a round on a
-rebuilt ledger cannot go on either, or a rebuild finds records going out of view while the journal moves things;
-or after four widenings. A round's walk sorts each folder's entries against the ledger as it leaves the
-folder, on several threads, and keeps whole only what the ledger does not account for; of the rest it keeps
-the object each is and its folder, some 30 bytes an entry, and what a scope takes from the ledger under a
-folder it does not list the same way. The ledger is held as the state stores it, about 150 bytes an entry, and
-the round decodes the base and rows of the set alone, making again what it takes in of the rest from its
-ledger entry and row. A rebuild walks the tree against every row's glance and the base the same way, keeping
-of what they account for a witness of what was read, which the judging of each row checks; then the round
-walks again, sorted by the ledger rebuilt. The daemon's check keeps such a witness of what its walk takes as
-the ledger has it. So a sync after a device's first holds a few hundred bytes an entry, about 300 MB at
-842,000 entries. A harness build decides every incremental round the full way as well, on the same scan,
-journal and state, and fails the sync unless every decision is the same: the rows the scan was given,
-identification, the rows, the mass-delete check, twins, the plan, the operations, the local steps, what is out
-of view, and nothing at all outside the set; the walk keeps every node whole beside what it sorted, and the
-rows it was given, the check and a rebuild must be the same from either; after a
-finalize, the base, rows and ledger must be what a full one leaves; and on a ledger kept, the ledger rebuilt
+brought it. The round runs the full sync's own identification, merge, apply, push and finalize on those alone:
+the trees, rows and scan it gives them hold nothing else, and what they leave out is the same on every side.
+Any decision about an object loaded only as a neighbour means the set was too small: it is widened and decided
+again, and nothing is written before that settles. An agreeing round writes the ledger for what it held, a
+full one writes it whole. With no ledger from a sync of this build, configuration, rules and selection, with a
+mark or queued commit from a run that did not finish, or on a dry run, which so trusts no ledger kept, holds
+no more than a sync that carries a change and keeps of its work only what it read, the scan's rows and the
+manifests, its state refusing any other write, the ledger is rebuilt from the state instead, said in the
+sync's output and the daemon's log: a scan given every row, then one pass over the base and the rows in object
+order, puts for each object the entry a full finalize that decided nothing would write, where a full sync
+would find it settled (its row read whole, not racy, nothing on its way, the metadata the base was agreed at,
+held at the base's entries, and the scan finding it as the object its inode says, at those entries, as its row
+has it; or with no row, out of view here), and takes everything else as written since. The round then runs as
+on a ledger kept, and its finalize writes the ledger whole. A round on a ledger kept that finds one inode at
+two places in the scan, as when something moves while it walks, or that identification takes a folder for
+another object than its inode says, goes again on a fresh scan and the ledger rebuilt. The full sync runs
+instead, said too, on a first sync, with no base to rebuild from; with copies kept by `cairn exclude` found by
+inode; with a leftover of a run that did not finish; when the journal's operations besides notes, the set or
+what a rebuild finds unsettled comes to more than a quarter of the tree, the set counting only what the state
+holds something of, so not the ID a join's adoption leaves behind for each file it took in; when the journal
+does not replay on the part loaded; when a round on a rebuilt ledger cannot go on either, or a rebuild finds
+records going out of view while the journal moves things; or after four widenings. A round's walk sorts each
+folder's entries against the ledger as it leaves the folder, on several threads, and keeps whole only what the
+ledger does not account for; of the rest it keeps the object each is and its folder, some 30 bytes an entry,
+and what a scope takes from the ledger under a folder it does not list the same way. The ledger is held as the
+state stores it, about 150 bytes an entry, and the round decodes the base and rows of the set alone, making
+again what it takes in of the rest from its ledger entry and row. A rebuild walks the tree against every row's
+glance and the base the same way, keeping of what they account for a witness of what was read, which the
+judging of each row checks; then the round walks again, sorted by the ledger rebuilt. The daemon's check keeps
+such a witness of what its walk takes as the ledger has it. So a sync after a device's first holds a few
+hundred bytes an entry, about 300 MB at 842,000 entries. A harness build decides every incremental round the
+full way as well, on the same scan, journal and state, and fails the sync unless every decision is the same:
+the rows the scan was given, identification, the rows, the mass-delete check, twins, the plan, the operations,
+the local steps, what is out of view, and nothing at all outside the set; the walk keeps every node whole
+beside what it sorted, and the rows it was given, the check and a rebuild must be the same from either; after
+a finalize, the base, rows and ledger must be what a full one leaves; and on a ledger kept, the ledger rebuilt
 from the state must be it for everything the round leaves alone. A release build has no such oracle, so the
 daemon checks the bookkeeping instead, a day `--full-sync-secs` after the last sync whose every decision was
 the full sync's (one that took the whole tree or a rebuilt ledger, or the last check): the ledger kept against
