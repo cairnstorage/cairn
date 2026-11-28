@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.34 2026-11-28
+
+**Fixed:**
+
+- A sync no longer waits for good on a connection the network left half open, as when a machine's address
+  changes in the middle of a download: a read or a write that moves nothing for ten minutes fails as the
+  network's, and the next sync starts on a new connection.
+- `cairn status` and `cairn sync --dry-run` no longer hold the whole tree in memory. A dry run judges by the
+  state as a sync that carries a change does, its record of the tree rebuilt from the state rather than the
+  one kept trusted: on a tree of 868,000 entries 0.4 GB where it went past 10 GB. It says what the full way
+  says, and writes nothing but what its scan read, the state refusing any other write. `cairn status` names
+  what `cairn exclude` left out without loading the tree, and loads nothing when nothing is.
+
 ## 0.1.33 2026-11-19
 
 **Fixed:**
