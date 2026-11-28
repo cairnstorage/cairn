@@ -456,3 +456,190 @@ fn a_commit_taken_whose_chunks_went_since_still_gets_the_first_answer() {
     assert_eq!(b.read("f"), a.read("f"));
     server.fsck();
 }
+
+/// Between a device and the server: sends on, once, the head of the answer to a download of chunks and
+/// the first bytes of its body, and then nothing more, the connection held open. That is a connection
+/// half open after the network lost it, as an address changing leaves one, where nothing ever comes and
+/// nothing says so. Everything else goes through.
+struct Stalling {
+    url: String,
+    /// That it held an answer up.
+    held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Stalling {
+    fn start(backend: &str) -> Self {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let backend = backend.strip_prefix("http://").unwrap().to_string();
+        let (taken, held) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let shown = held.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let (backend, taken, held) = (backend.clone(), taken.clone(), held.clone());
+                std::thread::spawn(move || {
+                    if let Ok(upstream) = std::net::TcpStream::connect(&backend) {
+                        relay_stalling(client, upstream, taken, held);
+                    }
+                });
+            }
+        });
+        Self { url, held: shown }
+    }
+}
+
+/// One connection both ways. The first download of chunks of all the proxy's connections, `taken`,
+/// gets the head of its answer and 100 bytes of the body, and then the connection goes quiet for good.
+fn relay_stalling(
+    client: std::net::TcpStream,
+    upstream: std::net::TcpStream,
+    taken: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::Arc;
+    let has = |data: &[u8], what: &[u8]| data.windows(what.len()).position(|w| w == what);
+    // ureq sends one request on a connection at a time, so the next answer is this one's.
+    let stall = Arc::new(AtomicBool::new(false));
+    {
+        let (mut from, mut to) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+        let stall = stall.clone();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if has(&buf[..n], b"/chunks/download ").is_some() && !taken.swap(true, SeqCst) {
+                    stall.store(true, SeqCst);
+                }
+                if to.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(std::net::Shutdown::Both);
+        });
+    }
+    let (mut from, mut to) = (upstream, client);
+    let mut buf = vec![0u8; 65536];
+    let mut answer = Vec::new();
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if !stall.load(SeqCst) {
+            if to.write_all(&buf[..n]).is_err() {
+                break;
+            }
+            continue;
+        }
+        answer.extend_from_slice(&buf[..n]);
+        let Some(head) = has(&answer, b"\r\n\r\n") else {
+            continue;
+        };
+        let upto = head + 4 + 100;
+        if answer.len() < upto {
+            continue;
+        }
+        let _ = to.write_all(&answer[..upto]);
+        held.store(true, SeqCst);
+        // Nothing more, and nothing closed: both sockets stay open with this thread.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Both);
+}
+
+/// `cairn sync` of `d`, or, if it has not ended within `limit`, what it said until it was killed.
+fn sync_within(
+    sb: &Sandbox,
+    d: &Device,
+    env: &[(&str, &str)],
+    limit: std::time::Duration,
+) -> Result<Run, Run> {
+    let (out, err) = (sb.path("sync.out"), sb.path("sync.err"));
+    let mut cmd = std::process::Command::new(CAIRN);
+    cmd.args(["--root", d.root.to_str().unwrap(), "sync"])
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let started = std::time::Instant::now();
+    let code = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status.code());
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let run = |code| Run {
+        code,
+        stdout: std::fs::read_to_string(&out).unwrap_or_default(),
+        stderr: std::fs::read_to_string(&err).unwrap_or_default(),
+    };
+    match code {
+        Some(code) => Ok(run(code)),
+        None => Err(run(None)),
+    }
+}
+
+/// The answer to a download stops partway, its connection open and silent. The read gives up once
+/// nothing has come for the client's bound on silence, made short here, the request is tried again
+/// and that is said, and the sync ends with the file. With no such bound the sync never ends.
+#[test]
+fn an_answer_that_stops_partway_is_given_up_and_asked_again() {
+    let (sb, server, a, b) = pair("net-quiet");
+    // Incompressible, so the answer's body is as long as the file.
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let data: Vec<u8> = (0..512 * 1024)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    a.write("big", &data);
+    a.synced();
+
+    let proxy = Stalling::start(&server.url);
+    let config = b.path(".cairn/config.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    value["server"] = serde_json::Value::String(proxy.url.clone());
+    std::fs::write(&config, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+    let tune = [("CAIRN_FP_TUNE", "client.quiet_ms=2000")];
+    let run = sync_within(&sb, &b, &tune, std::time::Duration::from_secs(90))
+        .unwrap_or_else(|run| panic!("the sync never ended:\n{}", run.text()));
+    assert!(
+        proxy.held.load(std::sync::atomic::Ordering::SeqCst),
+        "the proxy held nothing up, so this tested nothing: {}",
+        run.text()
+    );
+    assert!(run.ok(), "{}", run.text());
+    let said = retries(&run);
+    assert!(
+        said.iter().any(|l| l.starts_with(
+            "downloading chunks: reading the response: nothing came for 2 s: timeout: per read; trying again in "
+        )),
+        "{}",
+        run.text()
+    );
+    assert_eq!(b.read("big"), data);
+    converge(&[&a, &b]);
+}

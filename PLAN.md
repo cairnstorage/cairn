@@ -379,10 +379,11 @@ which is refused pauses as one most of which vanished does, and `--allow-mass-de
 since nothing is deleted. What is gone, whatever took it, is a delete as before, which `cairn deleted`
 lists to bring back. A request
 the network fails in a way that says nothing about the request (no socket buffers, a connection reset,
-refused or closed before the whole answer, a name not found, a proxy's 502 to 504) is tried again within
-it: over about a minute in a sync, a few seconds in a command a person waits on, about three minutes at
-the most however slow each try. The daemon's log says a request's first new try and its outcome; past
-the budget the sync fails, and the next picks up from the durable queue. The UI
+refused or closed before the whole answer, one on which nothing has come or gone for ten minutes once
+the answer began or while the request went out, as on one left half open, a name not found, a proxy's
+502 to 504) is tried again within it: over about a minute in a sync, a few seconds in a command a person
+waits on, about three minutes at the most however slow each try. The daemon's log says a request's first
+new try and its outcome; past the budget the sync fails, and the next picks up from the durable queue. The UI
 names the state and the action: "waiting for permission", "destination cannot represent this name",
 "file keeps changing".
 

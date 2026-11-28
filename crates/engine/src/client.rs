@@ -148,6 +148,22 @@ impl Retries {
 /// under way: a server whose host drops every packet costs 30 s a connect.
 const MAX_REQUEST_TIME: Duration = Duration::from_secs(180);
 
+/// The longest the server may send nothing, before its answer or partway through it, and the longest
+/// it may take nothing of a request as it goes. Past that the connection counts as lost to the network,
+/// as a firewall dropping it or an address changing leaves it: half open, with nothing ever coming, and a
+/// read on it without a bound never ends. ureq's per-read limit covers the wait for an answer's head
+/// too, so it is the same length as that wait and changes nothing there. A body comes after the head,
+/// which the server sends once the whole answer is ready, so any silence in it is the network's.
+const QUIET: Duration = Duration::from_secs(600);
+
+/// [`QUIET`], or shorter for a test.
+fn quiet() -> Duration {
+    Duration::from_millis(cairn_failpoint::tuned(
+        "client.quiet_ms",
+        QUIET.as_millis() as u64,
+    ))
+}
+
 /// The wait before the next try, if there is one: the budget's next, unless it would take the request
 /// past `cap`.
 fn next_wait(
@@ -232,8 +248,9 @@ fn transient_io(e: &io::Error) -> bool {
 
 /// As [`transient_io`], in ureq's terms, and a name that could not be looked up. ureq reports any
 /// ETIMEDOUT as a timeout of the step it was in, which is the kernel's unless it is one this client
-/// sets: the connect's 30 s is ETIMEDOUT's other face and is tried again, the 600 s wait for an answer
-/// is a server that is there and not answering, and is not.
+/// sets. The connect's 30 s is ETIMEDOUT's other face and is tried again. The 600 s wait for an answer
+/// is a server that is there and not answering, and is not. A connection that has gone [`QUIET`] after
+/// the answer began, or while the request was going out, is one the network lost, and is.
 fn transient(e: &ureq::Error) -> bool {
     match e {
         ureq::Error::Io(e) => transient_io(e),
@@ -278,9 +295,24 @@ struct Failure {
 
 impl Failure {
     fn of(what: &str, e: ureq::Error) -> Self {
+        Self::in_step(what, "cannot reach the server", e)
+    }
+
+    /// `e` in `step` of `what`, a connection gone [`QUIET`] said as such before ureq's words for it.
+    fn in_step(what: &str, step: &str, e: ureq::Error) -> Self {
+        let transient = transient(&e);
+        let quiet = match e {
+            ureq::Error::Timeout(Timeout::PerRead) => Some("nothing came"),
+            ureq::Error::Timeout(Timeout::PerWrite) => Some("nothing went"),
+            _ => None,
+        };
+        let mut error = anyhow::Error::new(e);
+        if let Some(quiet) = quiet {
+            error = error.context(format!("{quiet} for {}", seconds(self::quiet())));
+        }
         Self {
-            transient: transient(&e),
-            error: anyhow::Error::new(e).context(format!("{what}: cannot reach the server")),
+            transient,
+            error: error.context(format!("{what}: {step}")),
         }
     }
 }
@@ -390,7 +422,9 @@ impl Client {
         let config_http = Agent::config_builder()
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(30)))
-            .timeout_recv_response(Some(Duration::from_secs(600)))
+            .timeout_recv_response(Some(QUIET))
+            .timeout_per_read(Some(quiet()))
+            .timeout_per_write(Some(quiet()))
             .tls_config(
                 TlsConfig::builder()
                     .root_certs(RootCerts::PlatformVerifier)
@@ -493,10 +527,7 @@ impl Client {
             .with_config()
             .limit(MAX_RESPONSE)
             .read_to_vec()
-            .map_err(|e| Failure {
-                transient: transient(&e),
-                error: anyhow::Error::new(e).context(format!("{what}: reading the response")),
-            })?;
+            .map_err(|e| Failure::in_step(what, "reading the response", e))?;
         // As if the connection were lost with the answer, which the server has sent all the same.
         cairn_failpoint::network(point, true).map_err(|e| Failure {
             transient: transient_io(&e),
@@ -1249,6 +1280,9 @@ mod tests {
         assert!(transient(&ureq::Error::Other(Box::new(LookupFailed(
             ureq::Error::HostNotFound
         )))));
+        // The connection went quiet partway through the answer, or the request.
+        assert!(transient(&ureq::Error::Timeout(Timeout::PerRead)));
+        assert!(transient(&ureq::Error::Timeout(Timeout::PerWrite)));
         // The server is there, and has not answered in ten minutes.
         assert!(!transient(&ureq::Error::Timeout(Timeout::RecvResponse)));
         assert!(!transient(&ureq::Error::BodyExceedsLimit(1)));
