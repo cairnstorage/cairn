@@ -15,7 +15,7 @@ Other phones word the system's screens a little differently.
   alone, by `cairn-server token remove <id>` with the ID from `cairn-server token list`
 - **The APK**, `cairn-<version>-android.apk` one for every phone, among the files of each release from
   0.1.29 on: on [cairn.storage/download](https://cairn.storage/download/), the latest release's page, and
-  [GitHub's latest release](https://github.com/stepankandrushin/cairn/releases/latest). Each is signed by the
+  [GitHub's latest release](https://github.com/cairnstorage/cairn/releases/latest). Each is signed by the
   project's key, whose certificate's SHA-256 is
   `dc981e26f3084defacb05268103e31ba30eb7cd6c01734ae9f19742f56009006` `apksigner verify --print-certs` on the
   APK shows it. Android installs an update only when the same key signed it, so an APK built from the source
