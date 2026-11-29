@@ -482,5 +482,6 @@ On Windows, a cairn.exe that carries Explorer's handler is built after it, as sc
 ## License
 
 The server and storage `cairn-server` `cairn-store` and the test harness are
-[AGPL-3.0-only](LICENSE-AGPL). The protocol, engine, client, mobile and failpoint crates, and the iPhone
-app, are [Apache-2.0](LICENSE-APACHE), so any client can embed them.
+[AGPL-3.0-only](LICENSE-AGPL). The protocol, engine, client, tray, Explorer, mobile, release and failpoint
+crates, and the iPhone and Android apps, are [Apache-2.0](LICENSE-APACHE), so any client can embed them. A
+contribution is under the license of what it changes.

@@ -62,6 +62,7 @@ These outrank features and speed; each has failure tests.
 | Updates | Each daemon asks its release's feeds about once an hour, the project's own site first and its GitHub mirror only when that does not answer, and installs a newer release itself, `cairn` and the tray beside it, restarting into it between syncs; a person can also ask, by `cairn update now` or in the tray, or set it to only notify, or off. What it installs is an Ed25519-signed list of every file's size and SHA-256 and on macOS also a bundle signed by the team of the one it replaces. The server is not among them, nor the phone apps: a release carries the signed Android APK, installed from it by hand, and the iPhone app comes through TestFlight, so `update.json` lists only what installs itself from it | A fix reaches every device within the hour, and nobody stays on an old version by forgetting. No permission is asked again: macOS keeps them for the signing team, which Developer ID gives every release, and Windows by path. A key of the project's own rather than an OS certificate is what is trusted, so Linux is covered alike, and a build from source updates from nobody's releases but its builder's. Because the key is what is trusted, where the file comes from is not: a release's files are named beside `update.json` so the one signed file serves from the site and from GitHub alike, a release waits for no one else's service, and either being down delays no update. A release is tested before it is published by the full suite on the machine that builds it, with nothing skipped, rather than by waiting for a hosted CI, which still runs on every push as a second check. The server goes first by hand, because a client takes a release on a new protocol only once its server speaks it |
 | Mobile | Swift/SwiftUI and Kotlin, a Rust core crates/mobile through uniffi. A phone keeps no replica: it lists a folder when it is opened, downloads a file when it is opened, and follows the change feed from the head for what the Files app has seen. Photos and videos go up in one request each `PUT /file` which the server stores and commits as the phone; the iOS system sends them in the background through PhotoKit's upload extension, and the app sends them itself while open, when asked and overnight. The Files app (a File Provider extension) shows a folder, downloads on demand, and adds new files and folders; it changes nothing already there. On Android the app finds new photos and videos, in the folders switched on (the camera's by default; screenshots and each other app's folder only when chosen), by each MediaStore volume's generation number, a row's `generation_modified` past the last seen, and sends them itself through WorkManager: a little after they appear (a content trigger) on the network and power chosen, in a run every hour that starts on any and sends only on those, and at Upload now as a foreground job; it asks to be left out of battery optimization, keeps when each run started in the background, and once it is opened after two hours away with none started and something waiting, says the phone holds it back, with the phone's own setting for it; each is read as its original, its location kept. The Files picker's document provider does what the File Provider does, and a file written into it is kept in the app's files and queued as an upload like a photo | A namespace can hold hundreds of thousands of objects and an extension has little memory, so a replica would cost a phone what it browses least. A photo backup is reliable on iOS only when the system sends it: an app is suspended within seconds of leaving the screen, and the system's upload sends one request, built ahead, whose answer it keeps only the headers of. That request's IDs are chosen and kept before it is sent, so a phone or a server killed at any step, or the system and the app sending the same photo, makes one file. Deleting from a phone waits until conflicts are handled there as on a computer. Android lets an app's own jobs run in the background, so no system uploader is needed there; but battery optimization puts them off for hours, and a phone's maker may freeze an app not opened lately, drop its jobs and not start it (Honor's App launch, Xiaomi's Autostart), which no API tells the app, so only a run that did not start shows it, and the hourly one starts whatever the network so that a phone on mobile data all day is not taken for one holding it back; but a camera writes a photo hidden (pending) and shows it later with the `generation_added` it had while hidden, so only `generation_modified` is sure to pass what was seen. A writer of the Files picker closes its file and is gone, with no answer to wait for: queued, the file is sent however long that takes. Android's MediaStore holds every app's images, a messenger's and a browser's beside the camera's, each in a folder of its own, so each folder is a choice, and a folder switched off drops what waits from it, but never one already sent, which might arrive twice |
 | Deployment | One binary + storage (+ PostgreSQL at scale) | No fleet of supporting services |
+| License | AGPL-3.0-only for the server, its storage and the test harness, which runs the server; Apache-2.0 for the rest: the protocol, engine, CLI, tray, Explorer's badges, the phones' core and both apps, the release tool and the failpoints. No contributor agreement: a contribution comes under the license of what it changes, inbound=outbound, as GitHub's terms also say. No Apache-2.0 crate depends on an AGPL one, and no dependency is GPL: each is permissive or MPL-2.0 | AGPL so that whoever runs a changed server for others offers them its source. Apache-2.0 so that any client, a company's or one in an app store, can embed what a client needs: the FSF holds every GPL and AGPL to conflict with the App Store's terms. Apache-2.0 over MIT for its patent grant. Without an agreement, either license changes only with every contributor's consent, which is the point of confirming it before the first outside contribution |
 
 ## Data model
 
@@ -77,7 +78,8 @@ A file has an identity independent of its path:
 
 What follows from it:
 
-- Renaming a 100 GB directory changes one directory entry. A move keeps history and share links.
+- Renaming a 100 GB directory changes one directory entry. A move within a folder keeps history and share links;
+  one between folders is a copy and a delete (Sharing and access).
 - `chmod +x` is a metadata revision, with no content uploaded.
 - A symlink stores its target verbatim, broken ones included.
 - Clients hold a cursor and ask for everything after sequence N: resumable, cheap, exact.
@@ -456,7 +458,8 @@ the name of the directory their first device syncs it into, until they choose an
 accounts becomes the user `admin`'s, managing every folder there is, when the schema gains accounts.
 
 A shared folder is synced as a root of its own; mounting one into another root's tree, so that a recipient
-sees it inside their home, waits for moves between namespaces (Open). A folder a device's user may only read
+sees it inside their home, waits for milestone 5, a move across the mount being one between folders, below. A
+folder a device's user may only read
 takes nothing from it and loses nothing on it: the merge is given a local tree in which nothing shows as a
 change that could only go up, as it is never shown what is excluded. What is new there is held back; what
 changed there while the server's stayed as it was is carried, standing for the server's state as something
@@ -465,6 +468,18 @@ there is given up, so that it comes back; where both sides changed something the
 server's at the name. A sync completes and records its agreement as any other, so a reader costs no more,
 and every held-back change is listed until it is moved out of the root or the user may write, when it goes
 up.
+
+A move between two folders is a copy into the one and a delete from the other, as Seafile moves between its
+libraries: two journals share no atomic entry, and a folder's history is for those with access to it, so what it
+was before the move is not shown to the destination's members, to whom SharePoint's Move to shows it. What
+arrives is a new object, its history starting at the move; what left is deleted as anything is, so the source's
+members keep its history, and `cairn deleted` lists it and `cairn undelete` brings it back there until retention
+gives it up. The copy is committed first and the delete after it, by an operation ID of its own, so that a crash
+between the two leaves it in both and never in neither, and a retry finishes the delete. A move made through the
+server takes its chunks, which whoever moves it can read, into the destination's scope without sending them again.
+The shares and public links of what moved stay with the source's object and stop with its delete; the
+destination's managers share it again if they choose. On a device two folders are two roots, so their daemons
+already see a move from one to the other as a delete in one and something new in the other, each undone as above.
 
 A folder's managers also share any object in it, its root too: with a user at `read` or `write` or by a
 public link, which only reads and may expire. Either reaches the object and what is in it and nothing above or
@@ -526,13 +541,14 @@ it when a decision leans on it, and save the page in sources/
 
 ## Open
 
-- **License.** AGPL-3.0-only for the server and storage, Apache-2.0 for the protocol, engine and client,
-  so any client can embed them. Applied to meet milestone 0 the owner confirms it before the first
-  outside contribution, since changing it afterwards needs every contributor's consent.
 - **Name.** "cairn", "cairn-cli" and "cairn-sync" are other projects' crates on crates.io so publishing
-  crates there needs other names. GitHub has many unrelated "cairn" repos, none of them a file sync tool
-  when checked at the first release. No trademark register has been searched yet.
-- **Moves between namespaces.** Two journals cannot share one atomic entry: decide whether object
-  identity and history survive, or a move is a copy plus a delete.
+  crates there needs other names, and two other programs install a `cairn` command. GitHub has many unrelated
+  "cairn" repos, none of them a file sync tool. No CAIRN trademark read covers file sync, storage or backup:
+  the USPTO's 60 live ones, and outside the US (TMview, the EUIPO, WIPO's Madrid records) 27 live in classes 9,
+  38 and 42, for a game, eyewear, oil and gas, a publisher's software and e-books, but for five in class 9 in
+  Chinese, Indian, Korean and Ukrainian registers whose goods were not read. Nearest: an EU application for data storage by
+  blockchain under a longer name holding CAIRN, and a UK one in classes 9 and 42 whose goods that register,
+  which refuses scripts as WIPO's Global Brand Database does, would not show. Cairn holds no mark; whether to
+  rename, or to apply for one, is open.
 - **Offline interval.** Settled: no limit. Retention gives up revisions' content and keeps the journal and every
   tombstone whole, so a device away for any length of time still replays what it missed.
