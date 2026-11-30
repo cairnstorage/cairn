@@ -291,8 +291,6 @@ enum Command {
         #[arg(long)]
         no_sync: bool,
     },
-    /// This device's Cairn and its updates: by default each daemon asks the feed every hour or so and
-    /// installs a new release, `cairn` and the tray beside it, restarting into it between syncs.
     /// Badges on each entry's icon in Windows Explorer, as the daemon of its root says: synced,
     /// syncing, something not synced inside (a warning), or not synced (an error).
     #[cfg(windows)]
@@ -300,6 +298,8 @@ enum Command {
         #[command(subcommand)]
         what: ExplorerCommand,
     },
+    /// This device's Cairn and its updates: by default each daemon asks the feed every hour or so and
+    /// installs a new release, `cairn` and the tray beside it, restarting into it between syncs.
     Update {
         #[command(subcommand)]
         what: Option<UpdateCommand>,

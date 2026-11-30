@@ -257,7 +257,7 @@
   network; until it is answered nothing syncs there, though nothing is lost. The tray set to start at login moves
   itself to its new agent, `storage.cairn.tray` as it starts, and removes `com.cairn.tray.plist` A daemon's
   agent written from README.md names the old identifier, and goes on starting the daemon, but Login Items may no
-  longer show it as Cairn: `launchctl bootout` it, write it anew as README.md has it, with
+  longer show it as Cairn: `launchctl bootout` it, write it anew as docs/desktop.md has it, with
   `AssociatedBundleIdentifiers` `storage.cairn` and the label `storage.cairn.daemon.<root>` (the word `daemon`
   keeps a root called tray apart from the tray's agent), and `launchctl bootstrap` it. The old identifiers' rows
   in Local Network stay until removed, and the tray's web view leaves its old data unused, which can be deleted:

@@ -49,6 +49,8 @@ on the owner's own trees and machines.
 
 - PLAN.md — the design and build order; before any design or code work.
 - docs/protocol.md docs/format.md — the wire and on-disk formats; before changing either.
+- README.md and its parts docs/client.md server.md desktop.md comparison.md — the users' guide by task; when a
+  command, flag, path or step they show changes.
 - docs/android.md — the Android app's manual, its screenshots in docs/android/ also published as
   cairn.storage/android/ - when the app's screens change, retake them as that site's shots/README.md says
 - scripts/ci.sh — the checks and every test, on the real disk in /var/tmp since tmpfs hid a bug, under
