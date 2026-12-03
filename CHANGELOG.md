@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.35 2026-12-03
+
+**Fixed:**
+
+- A folder left out with `cairn exclude`, with or without `--remove-local`, no longer makes every later sync
+  hold the whole tree in memory until `cairn include`: on a tree of 906,000 entries that took a daemon past 10 GB
+  and it was killed. The sync after `cairn exclude` rebuilds its record of the tree from the state, and every one
+  after takes what changed, as with a rule in `.cairn/ignore`. The copy left here still stays out wherever it
+  moves, and so does anything new at its path.
+- A folder the server moves into or out of one excluded by identity is taken whole by a sync that carries a
+  change, so that everything in it goes out of view, or comes into it, as with a rule.
+
 ## 0.1.34 2026-11-28
 
 **Fixed:**
