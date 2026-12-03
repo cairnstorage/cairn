@@ -110,6 +110,7 @@ default-filter = """not (
     test(=an_edit_kept_while_the_tree_keeps_moving_is_one_copy) |
     test(/^an_edit_while_a_files_metadata_is_set_is_sent::/) |
     test(=an_edit_whose_event_was_lost_waits_for_the_check_or_the_reconcile) |
+    test(=an_exclusion_on_a_big_root_leaves_its_syncs_on_the_ledger) |
     test(/^changes_that_meet_go_the_incremental_way::/) |
     test(/^every_kind_of_change_goes_the_incremental_way_and_reaches_the_other_device::/) |
     test(/^every_kind_of_change_is_seen_past_the_fast_path::/) |

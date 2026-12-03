@@ -800,6 +800,9 @@ pub struct Session {
     pub unscanned: BTreeSet<ObjectId>,
     /// How many objects the ledger speaks for, or will once rebuilt: what a round is measured against.
     pub size: usize,
+    /// Entries at the path or inode of a copy kept by `cairn exclude`, by path and inode, that a round
+    /// found held here or not otherwise than its scan took them: the scan takes them as found.
+    pub at_copies: BTreeMap<(Vec<Name>, u64, u64), bool>,
 }
 
 /// Why a sync cannot read the ledger, and whether rebuilding it from the state stands in for it.
@@ -831,12 +834,6 @@ impl Session {
                 rebuild,
             }))
         };
-        if !selection.copies.is_empty() {
-            return closed(
-                "copies kept here by `cairn exclude` are found by inode, which needs the whole tree",
-                false,
-            );
-        }
         // A first sync has nothing to rebuild from.
         let rebuild = root.state.has_base()?;
         // What the state says, judged afresh as the daily check judges it, and not what the ledger
@@ -889,6 +886,7 @@ impl Session {
             unsettled: BTreeSet::new(),
             just_rebuilt: false,
             unscanned: BTreeSet::new(),
+            at_copies: BTreeMap::new(),
         }))
     }
 
@@ -909,6 +907,7 @@ impl Session {
             unsettled: BTreeSet::new(),
             just_rebuilt: false,
             unscanned: BTreeSet::new(),
+            at_copies: BTreeMap::new(),
         })
     }
 
@@ -991,6 +990,80 @@ impl Before<'_> {
         base.or_else(|| self.journal.kinds.get(id).copied())
     }
 
+    /// The objects the base or the journal may have along a path, from the top, each step those with an
+    /// entry of that name in a folder of the step before: more than either tree has there, never fewer,
+    /// so that a part of the tree holding them all resolves the path as the whole tree does.
+    pub fn along(&self, path: &[Name]) -> Vec<Vec<ObjectId>> {
+        let mut steps: Vec<Vec<ObjectId>> = Vec::new();
+        let mut at = vec![ObjectId::ROOT];
+        for name in path {
+            let named = |links: &[Link], f: &ObjectId| {
+                links.iter().any(|l| l.parent == *f && l.name == *name)
+            };
+            let mut next: Vec<ObjectId> = Vec::new();
+            for f in &at {
+                next.extend(self.ledger.children_of(f).filter(|x| {
+                    !self.is_dirty(x) && self.ledger.links_of(x).is_some_and(|l| named(&l, f))
+                }));
+                next.extend(
+                    self.dirty_nodes
+                        .iter()
+                        .filter(|(_, n)| n.links.iter().any(|l| l.parent == *f && l.name == *name))
+                        .map(|(id, _)| *id),
+                );
+                next.extend(
+                    self.journal
+                        .into
+                        .get(f)
+                        .into_iter()
+                        .flatten()
+                        .filter(|x| self.journal.links.get(x).is_some_and(|l| named(l, f))),
+                );
+            }
+            next.sort();
+            next.dedup();
+            if next.is_empty() {
+                break;
+            }
+            steps.push(next.clone());
+            at = next;
+        }
+        steps
+    }
+
+    /// Every object with a row at this inode, with the birth time the row has: the ledger's entries but
+    /// for what was written since, and the rows written since. With `scanned`, not those the scan is not
+    /// given, which the selection's view takes.
+    pub fn records_at(
+        &self,
+        (dev, ino): (u64, u64),
+        scanned: bool,
+    ) -> Vec<(ObjectId, Option<cairn_protocol::Timestamp>)> {
+        let mut out: Vec<(ObjectId, Option<cairn_protocol::Timestamp>)> = self
+            .ledger
+            .at_inode(&(dev, ino))
+            .filter(|x| !self.is_dirty(x))
+            .filter_map(|x| Some((x, self.ledger.seen_of(&x)?.fp.btime)))
+            .collect();
+        out.extend(
+            self.dirty_rows
+                .iter()
+                .filter(|(id, r)| {
+                    (r.fp.dev, r.fp.ino) == (dev, ino) && !(scanned && self.unscanned.contains(id))
+                })
+                .map(|(id, r)| (*id, r.fp.btime)),
+        );
+        out
+    }
+
+    /// Whether an object had a row when the ledger was written, or has one written since.
+    fn has_record(&self, id: &ObjectId) -> bool {
+        match self.is_dirty(id) {
+            true => self.dirty_rows.contains_key(id) && !self.unscanned.contains(id),
+            false => self.ledger.seen_of(id).is_some(),
+        }
+    }
+
     /// Every row's view for the scan, as a map of all of them would give it: on two rows at one inode,
     /// the later object's.
     pub fn scan_rows(&self) -> HashMap<(u64, u64), crate::state::Looked<'_>> {
@@ -1031,6 +1104,31 @@ impl Before<'_> {
             }
         }
         out
+    }
+}
+
+/// What a scan asks at the path or inode of a copy kept by `cairn exclude`, before the round has loaded
+/// anything: a guess from the ledger, what was written since and the journal, which takes for held what
+/// has a record at the path in either tree as far as those say, even where a view leaves it out. The
+/// round asks again of the part of the tree it loads, which holds everything `along` the path and at
+/// the inode, and goes again where the two differ.
+impl crate::selection::Records for Before<'_> {
+    fn at_path(&self, path: &[Name]) -> Vec<ObjectId> {
+        let steps = self.along(path);
+        match steps.len() == path.len() {
+            true => steps
+                .last()
+                .into_iter()
+                .flatten()
+                .filter(|x| self.has_record(x))
+                .copied()
+                .collect(),
+            false => Vec::new(),
+        }
+    }
+
+    fn at_inode(&self, dev: u64, ino: u64) -> Vec<(ObjectId, Option<cairn_protocol::Timestamp>)> {
+        self.records_at((dev, ino), true)
     }
 }
 
@@ -1210,7 +1308,7 @@ impl<'a> Word<'a> {
                 }
             }
             // A folder a round decides about has every name in it looked at, and one the journal moves,
-            // with rules by path, everything under it.
+            // where a folder's place decides what is in view, everything under it.
             if b.kind(x) == Some(ObjectKind::Dir) {
                 open_here.insert(*x);
                 if rules && b.journal.moved.contains(x) {
@@ -2454,8 +2552,8 @@ struct Closing<'a, 's> {
     c: &'a Classified<'s>,
     /// The base's objects in each folder, for the objects the ledger no longer speaks for.
     dirty_children: HashMap<ObjectId, Vec<ObjectId>>,
-    /// Whether rules by path decide what is in view, so that a folder the journal moves can take
-    /// everything in it out of view, or bring it in.
+    /// Whether where a folder is decides what is in view, by rules or a folder excluded by identity, so
+    /// that a folder the journal moves can take everything in it out of view, or bring it in.
     rules: bool,
     /// Decided about here for what a decision fell on or a mark names, whatever the scan found.
     also: &'a BTreeSet<ObjectId>,

@@ -114,12 +114,15 @@ fn started(label: &str) -> (Sandbox, Server, Device, Device) {
 }
 
 /// How many entries a sync's output says it looked at, of how many.
+#[track_caller]
 fn looked_at(run: &Run) -> (u64, u64) {
-    let line = run
+    let Some(line) = run
         .stdout
         .lines()
         .find(|l| l.starts_with("looked at ") && l.contains(" entries"))
-        .unwrap_or_else(|| panic!("no count of what was looked at: {}", run.text()));
+    else {
+        panic!("no count of what was looked at: {}", run.text());
+    };
     let words: Vec<&str> = line.split_whitespace().collect();
     (words[2].parse().unwrap(), words[4].parse().unwrap())
 }
@@ -1202,14 +1205,99 @@ fn where_the_ledger_cannot_vouch_it_is_rebuilt_or_the_whole_tree_taken() {
     incremental(&a);
     incremental(&b);
     assert_eq!(b.read("d/e/f3"), b"edited with no ledger");
-    // A copy kept here by `cairn exclude`, found by inode wherever it goes.
+    // `cairn exclude`, whose copy here stays: the ledger is rebuilt once, as for a rule.
     let run = a.cairn(&["exclude", "fill"]);
-    assert!(run.ok(), "{}", run.text());
+    rebuilt(&run, "what is excluded");
     a.write("f1", "edited again");
-    whole(&a.sync(), "copies kept here");
-    whole(&a.sync(), "copies kept here");
+    incremental(&a);
+    incremental(&a);
     incremental(&b);
     assert_eq!(b.read("f1"), b"edited again");
+}
+
+/// `cairn exclude` on a root big enough that taking it whole shows: the sync after it rebuilds the ledger,
+/// and every later one looks at what changed and not at the thousands of files beside it. A copy taken
+/// from here with `--remove-local`, generated again at its path and moved; a copy left here, changed and
+/// moved: each stays out wherever it goes, and nothing of either goes up. On a root of 906,000 entries one
+/// exclusion had every later sync take the whole tree, and a daemon was killed for the memory.
+#[test]
+fn an_exclusion_on_a_big_root_leaves_its_syncs_on_the_ledger() {
+    let (_sb, _s, a, b) = pair("incr-exclude-big");
+    for i in 0..2_000 {
+        a.write(&format!("bulk/{}/{i}", i % 40), format!("{i}"));
+    }
+    a.write("gen/out/1", "generated");
+    a.write("gen/out/2", "generated");
+    a.write("keep/src/main", "kept");
+    a.write("keep/target/obj", "built");
+    a.synced();
+    b.synced();
+    // A few entries of the thousands a sync taking the whole tree looks at.
+    #[track_caller]
+    fn few(run: &Run) {
+        let (looked, of) = looked_at(run);
+        assert!(
+            of > 2_000 && looked * 40 < of,
+            "looked at {looked} of {of}: {}",
+            run.text()
+        );
+    }
+    #[track_caller]
+    fn excluded(run: &Run) {
+        rebuilt(run, "what is excluded");
+        assert!(
+            !run.text().contains("looked at the whole tree"),
+            "{}",
+            run.text()
+        );
+    }
+
+    excluded(&a.cairn(&["exclude", "gen", "--remove-local"]));
+    assert!(!a.exists("gen"));
+    a.write("keep/src/main", "edited");
+    few(&incremental(&a));
+    a.write("gen/out/1", "generated again");
+    few(&incremental(&a));
+    std::fs::rename(a.path("gen"), a.path("gen-moved")).unwrap();
+    few(&incremental(&a));
+
+    excluded(&a.cairn(&["exclude", "keep/target"]));
+    a.write("keep/target/obj", "built again here");
+    a.write("keep/target/new", "new here");
+    a.write("keep/src/main", "edited again");
+    few(&incremental(&a));
+    std::fs::rename(a.path("keep/target"), a.path("keep/target-old")).unwrap();
+    few(&incremental(&a));
+
+    incremental(&b);
+    assert_eq!(b.read("keep/src/main"), b"edited again");
+    assert_eq!(b.read("gen/out/1"), b"generated");
+    assert_eq!(b.read("keep/target/obj"), b"built");
+    for gone in ["gen-moved", "keep/target/new", "keep/target-old"] {
+        assert!(!b.exists(gone), "{gone} went up");
+    }
+    assert_eq!(a.read("gen-moved/out/1"), b"generated again");
+    assert_eq!(a.read("keep/target-old/new"), b"new here");
+}
+
+/// What the server comes to have at the path of a copy `cairn exclude --remove-local` took from here is
+/// not the copy: it comes down, and syncs both ways, on the ledger, as the full sync takes it.
+#[test]
+fn what_the_server_puts_at_a_removed_copy_s_path_syncs_on_the_ledger() {
+    let (_sb, _s, a, b) = started("incr-exclude-held");
+    let run = a.cairn(&["exclude", "fill", "--remove-local"]);
+    rebuilt(&run, "what is excluded");
+    assert!(!a.exists("fill"));
+    std::fs::rename(b.path("fill"), b.path("fill-old")).unwrap();
+    b.write("fill/new", "new elsewhere");
+    incremental(&b);
+    incremental(&a);
+    assert_eq!(a.read("fill/new"), b"new elsewhere");
+    assert!(!a.exists("fill-old"));
+    a.write("fill/new", "edited here");
+    incremental(&a);
+    incremental(&b);
+    assert_eq!(b.read("fill/new"), b"edited here");
 }
 
 /// A run killed once it had stored what its scan read, before it pushed anything: an edit and, on Unix,
@@ -1349,8 +1437,8 @@ fn a_folder_deleted_elsewhere_deeper_than_the_widenings_goes_here_too() {
 }
 
 /// The other device moves a deep folder into one this device excludes by identity, then one out of it:
-/// what goes out of view goes from here, unchanged, and what comes into view comes down. There is no rule
-/// to take the moved folder whole: the copy `cairn exclude` keeps sends such a root the whole way.
+/// what goes out of view goes from here, unchanged, and what comes into view comes down. With no rule, the
+/// folder excluded by identity is what has a round take the moved folder whole.
 #[test]
 fn moves_into_and_out_of_a_folder_excluded_by_identity() {
     let (_sb, _s, a, b) = pair("incr-excluded-moves");
@@ -1365,12 +1453,18 @@ fn moves_into_and_out_of_a_folder_excluded_by_identity() {
     let run = a.cairn(&["exclude", "vault", "--remove-local"]);
     assert!(run.ok(), "{}", run.text());
     assert!(!a.exists("vault"));
+    // The copy `cairn exclude` keeps leaves this device's syncs on the ledger.
+    let ledger = |d: &Device| {
+        let (whole, run) = checked(d);
+        assert!(!whole, "{}: {}", d.name, run.text());
+        run
+    };
     for d in [&a, &a, &b] {
         checked(d);
     }
     std::fs::rename(b.path("proj"), b.path("vault/proj")).unwrap();
     checked(&b);
-    let (_, run) = checked(&a);
+    let run = ledger(&a);
     assert!(
         !a.exists("proj"),
         "moved out of view elsewhere: {}",
@@ -1378,9 +1472,9 @@ fn moves_into_and_out_of_a_folder_excluded_by_identity() {
     );
     std::fs::rename(b.path("vault/old"), b.path("old")).unwrap();
     checked(&b);
-    let (_, run) = checked(&a);
+    let run = ledger(&a);
     assert_eq!(a.read("old/1/2/3/4/5/6/kept"), b"kept", "{}", run.text());
-    checked(&a);
+    ledger(&a);
     let diff: Vec<String> = Picture::of(&a.root)
         .diff(
             &Picture::of(&b.root),

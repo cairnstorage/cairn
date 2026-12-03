@@ -1938,6 +1938,21 @@ fn sync_full(
                     continue;
                 }
                 Err(Declined::Rebuilt) => continue,
+                Err(Declined::Copies(found)) if s.at_copies.is_empty() => {
+                    s.at_copies = found;
+                    continue;
+                }
+                Err(Declined::Copies(_)) => {
+                    "what is at the path or inode of a copy kept by `cairn exclude` changed while the round looked at it".to_string()
+                }
+                Err(Declined::Unscoped) if scope.is_some() => {
+                    hit("sync.unscoped");
+                    scope = None;
+                    continue;
+                }
+                Err(Declined::Unscoped) => {
+                    "a round listing the whole tree asked to list the whole tree".to_string()
+                }
                 Err(Declined::Widen(more)) => {
                     if scope_widenings < SCOPE_WIDENINGS {
                         scope_widenings += 1;
@@ -2777,6 +2792,20 @@ enum Declined {
     Widen(crate::scope::Folders),
     /// The ledger was rebuilt from the state and a scan: the round, on it, with a scan of its own.
     Rebuilt,
+    /// The scan took an entry at the path or inode of a copy kept by `cairn exclude` otherwise than the
+    /// full sync would: the round again, its scan taking each of these as the round found it.
+    Copies(BTreeMap<(Vec<Name>, u64, u64), bool>),
+    /// Something new stands at a copy's path, and the copy's inode is not where the scope listed: the
+    /// round again, listing the whole tree, which finds the copy wherever it is.
+    Unscoped,
+}
+
+/// An entry the scan found at the path or inode of a copy kept by `cairn exclude`, and whether it left
+/// it out: what the round asks again once it has loaded the part of the tree that tells.
+struct CopyCheck {
+    path: Vec<Name>,
+    stat: crate::fsops::Stat,
+    out: bool,
 }
 
 /// A round on what changed alone, up to the merge: the scan, then the part of the tree the ledger cannot
@@ -2886,6 +2915,7 @@ fn incremental_head(
     }
     let checking = check && session.rebuilt.is_none();
     let scan_started = std::time::Instant::now();
+    let at_copies: RefCell<Vec<CopyCheck>> = RefCell::new(Vec::new());
     let scanned = {
         let before = Before {
             ledger: &session.ledger,
@@ -2937,7 +2967,7 @@ fn incremental_head(
             .collect();
         let word = marks
             .as_ref()
-            .map(|_| incr::Word::new(&before, &named, !selection.rules.is_empty()));
+            .map(|_| incr::Word::new(&before, &named, selection.by_place()));
         let list: Option<crate::scope::Folders> = marks.map(|mut list| {
             let mut add = |path: &Vec<Name>, whole: bool| {
                 *list.entry(path.clone()).or_insert(false) |= whole;
@@ -2967,6 +2997,25 @@ fn incremental_head(
             None => Some(&sorting),
         };
         let keep_all = sieve.is_some() && incr::oracle();
+        // An entry at the path or inode of a copy kept by `cairn exclude` is left out or not as the
+        // ledger, what was written since and the journal say the full sync would: the round asks again
+        // once it has loaded what tells. A rebuild's scan leaves every such entry out, and what this
+        // device holds there reads as unsettled.
+        let filter = |path: &[Name], st: &crate::fsops::Stat| {
+            if rebuilding || !selection.asks_of_records(path, st) {
+                return selection.leaves_out_roughly(path, st);
+            }
+            let out = match session.at_copies.get(&(path.to_vec(), st.dev, st.ino)) {
+                Some(out) => *out,
+                None => selection.leaves_out_by(path, st, &before, &mut Vec::new()),
+            };
+            at_copies.borrow_mut().push(CopyCheck {
+                path: path.to_vec(),
+                stat: st.clone(),
+                out,
+            });
+            out
+        };
         let scanned = scan_stable(
             root,
             known,
@@ -2974,7 +3023,7 @@ fn incremental_head(
             None,
             accounts,
             !dry_run,
-            &|path, st| selection.leaves_out_roughly(path, st),
+            &filter,
             date,
             &mut report.events,
             &mut report.conflicts,
@@ -3087,7 +3136,7 @@ fn incremental_head(
 
     let sorting = incr::Sorting::new(&before, &marked_inodes);
     let c = incr::classify(&sorting, &scanned);
-    let rules = !selection.rules.is_empty();
+    let rules = selection.by_place();
     let limit = session.limit();
     let unheld: BTreeSet<ObjectId> = selection
         .unheld
@@ -3114,6 +3163,14 @@ fn incremental_head(
         if let Some(x) = c.folder_of(path) {
             beside.insert(x);
         }
+    }
+    // What tells whether this device holds an entry at a copy's path or inode: everything either tree
+    // may have along that path, and every row at that inode.
+    let at_copies = at_copies.into_inner();
+    for check in &at_copies {
+        beside.extend(before.along(&check.path).into_iter().flatten());
+        let inode = (check.stat.dev, check.stat.ino);
+        beside.extend(before.records_at(inode, false).into_iter().map(|(x, _)| x));
     }
     let ids = incr::Ids::for_round();
     let host = root.config.device_name.clone();
@@ -3249,6 +3306,30 @@ fn incremental_head(
         let mut sel = selection.clone();
         let unheld_changed = sel.recheck_unheld(&root.dir, &remote);
         let mut view = owned(sel.view(&base, &remote, &mut rows));
+        // Each entry at a copy's path or inode, asked again of the part of the tree loaded, which holds
+        // what tells: taken as the full sync takes it, or the round again, its scan taking it so. Then the
+        // copies' records follow what was found, as the full sync's do.
+        let copies_followed = {
+            let records = crate::selection::InView {
+                view: &view,
+                rows: &rows,
+            };
+            let mut seen_copies = Vec::new();
+            let mut otherwise = BTreeMap::new();
+            for check in &at_copies {
+                let out = sel.leaves_out_by(&check.path, &check.stat, &records, &mut seen_copies);
+                if out != check.out {
+                    otherwise.insert((check.path.clone(), check.stat.dev, check.stat.ino), out);
+                }
+            }
+            if !otherwise.is_empty() {
+                return Ok(Err(Declined::Copies(otherwise)));
+            }
+            if scanned.listed.is_some() && sel.leaves_an_inode(&seen_copies) {
+                return Ok(Err(Declined::Unscoped));
+            }
+            sel.follow_copies(&seen_copies)
+        };
         let viewed: Vec<(ObjectId, Row)> = view
             .changed
             .iter()
@@ -3407,6 +3488,7 @@ fn incremental_head(
                 let full = oracle_full(
                     root,
                     (sbase, srows, ssel),
+                    (&at_copies, &sel.copies),
                     &session.journal.ops,
                     (every, &session.ledger),
                     &known,
@@ -3458,7 +3540,7 @@ fn incremental_head(
 
         // Decided, and within what was loaded for it: written as the full sync writes it, but for
         // a dry run, which writes nothing.
-        if unheld_changed {
+        if unheld_changed || copies_followed {
             *selection = sel;
             if !dry_run {
                 selection.store(root)?;
@@ -3560,6 +3642,7 @@ struct OracleFull {
 fn oracle_full(
     root: &Root,
     (base, rows0, sel0): (&Tree, &BTreeMap<ObjectId, Row>, &Selection),
+    (at_copies, followed): (&[CopyCheck], &[crate::selection::KeptCopy]),
     journal: &[Op],
     (scanned, ledger): (&ScanResult, &crate::incr::Ledger),
     known: &HashMap<(u64, u64), crate::state::Looked>,
@@ -3578,6 +3661,28 @@ fn oracle_full(
     sel.recheck_unheld(&root.dir, &remote);
     let mut rows = rows0.clone();
     let mut view = sel.view(base, &remote, &mut rows);
+    // What the round's scan left out at a copy's path or inode is what the full sync's leaves out there,
+    // and the copies' records follow it the same way.
+    let mut seen_copies = Vec::new();
+    for check in at_copies {
+        let out = sel.leaves_out(&check.path, &check.stat, &view, &rows, &mut seen_copies);
+        if out != check.out {
+            bail!(
+                "the round's scan {} {}, at a copy's path or inode, and the full sync's {}",
+                if check.out { "left out" } else { "kept" },
+                crate::scan::display_path(&check.path),
+                if out { "leaves it out" } else { "keeps it" },
+            );
+        }
+    }
+    let mut full_sel = sel.clone();
+    full_sel.follow_copies(&seen_copies);
+    if full_sel.copies != followed {
+        bail!(
+            "the round's records of copies kept by `cairn exclude` are {followed:?}, and the full sync's {:?}",
+            full_sel.copies
+        );
+    }
     let by_inode: HashMap<(u64, u64), Known> = rows
         .values()
         .map(|r| ((r.fp.dev, r.fp.ino), r.known()))

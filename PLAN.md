@@ -237,8 +237,9 @@ closed under what the merge reads besides the object: its ancestors on every sid
 by path, paths), every name in each folder any of its entries is or was in, on every side (collisions, twins,
 conflict names, adoption by name and content, what is out of view at that name), every name of a hard-linked
 file (the node and the scanned inode whole), everything in a folder among them (what is kept inside one
-deleted, what goes with one moved or excluded), with rules the whole of a folder the journal moves, and what
-was out of view at the last agreement. An object rewritten in place, at the one entry, inode and kind it had,
+deleted, what goes with one moved or excluded), with rules or a folder excluded by identity the whole of a
+folder the journal moves, and what was out of view at the last agreement. An object rewritten in place, at
+the one entry, inode and kind it had,
 takes no name, so its folders are not opened for it while no conflict copy can come of it: while the journal
 names it in updates alone if at all, and then only while it is as it was here or as this sync pushed or
 brought it. The round runs the full sync's own identification, merge, apply, push and finalize on those alone:
@@ -257,12 +258,18 @@ has it; or with no row, out of view here), and takes everything else as written 
 on a ledger kept, and its finalize writes the ledger whole. A round on a ledger kept that finds one inode at
 two places in the scan, as when something moves while it walks, or that identification takes a folder for
 another object than its inode says, goes again on a fresh scan and the ledger rebuilt. The full sync runs
-instead, said too, on a first sync, with no base to rebuild from; with copies kept by `cairn exclude` found by
-inode; with a leftover of a run that did not finish; when the journal's operations besides notes, the set or
+instead, said too, on a first sync, with no base to rebuild from; with a leftover of a run that did not
+finish; when the journal's operations besides notes, the set or
 what a rebuild finds unsettled comes to more than a quarter of the tree, the set counting only what the state
 holds something of, so not the ID a join's adoption leaves behind for each file it took in; when the journal
 does not replay on the part loaded; when a round on a rebuilt ledger cannot go on either, or a rebuild finds
-records going out of view while the journal moves things; or after four widenings. A round's walk sorts each
+records going out of view while the journal moves things; or after four widenings. A copy kept by `cairn
+exclude` is no reason for it: the scan leaves out an entry at a copy's path or inode, or keeps one this device
+holds there, as the ledger, what was written since and the journal say the full sync would; the round loads
+everything either tree may have along that path and every row at that inode, asks again as the full sync asks
+of the whole tree, and where the two differ goes again on a fresh scan taking each such entry as found, then
+follows the copies' records as the full sync does. A rebuild's scan leaves every such entry out, so that what
+this device holds there reads as unsettled. A round's walk sorts each
 folder's entries against the ledger as it leaves the folder, on several threads, and keeps whole only what the
 ledger does not account for; of the rest it keeps the object each is and its folder, some 30 bytes an entry,
 and what a scope takes from the ledger under a folder it does not list the same way. The ledger is held as the

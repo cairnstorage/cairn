@@ -382,6 +382,42 @@ fn an_edit_in_a_folder_not_watched_goes_with_the_next_sync() {
     wait_file(&db, &b.path("dark/f"), b"edited where nothing watches");
 }
 
+/// A copy `cairn exclude` left here, deleted and generated again at its path: a scoped round cannot tell
+/// the copy gone from moved where it did not list, so before its record moves to what is new there it
+/// lists the whole tree, which the full sync would have walked. What is new stays out as the copy did.
+#[test]
+fn a_copy_made_again_at_its_path_is_looked_for_in_the_whole_tree() {
+    let (sb, _s, a, b) = pair("scope-copy");
+    tree(&a, &b, 3, 3);
+    a.write("keep/target/obj", "built");
+    a.synced();
+    b.synced();
+    a.cairn(&["exclude", "keep/target"]).expect_ok();
+    let log = sb.path("a-steps");
+    let da = Daemon::start(
+        &a,
+        &["--reconcile-secs", DAY],
+        &[("CAIRN_FP_LOG", log.to_str().unwrap())],
+    );
+    da.wait_rest();
+    let mut s = Steps::new(log.clone());
+    s.mark();
+    std::fs::remove_dir_all(a.path("keep/target")).unwrap();
+    a.write("keep/target/new", "made again");
+    a.write("d0/e/f0", "beside it");
+    let db = Daemon::start(&b, &["--reconcile-secs", DAY], &[]);
+    wait_file(&db, &b.path("d0/e/f0"), b"beside it");
+    da.wait_rest();
+    let got = s.since();
+    assert!(count(&got, "sync.scoped") >= 1, "{got:?}");
+    assert!(count(&got, "sync.unscoped") >= 1, "{}", da.log());
+    a.write("d1/e/f1", "after it");
+    wait_file(&db, &b.path("d1/e/f1"), b"after it");
+    db.wait_rest();
+    assert_eq!(b.read("keep/target/obj"), b"built");
+    assert!(!b.exists("keep/target/new"), "{}", da.log());
+}
+
 /// The watcher stops reading, as one whose descriptor failed: every sync after it lists the whole tree,
 /// so an edit with no event, which a remote change wakes the daemon for, goes too.
 #[cfg(target_os = "linux")]

@@ -155,6 +155,40 @@ pub struct SeenCopy {
     stat: Stat,
 }
 
+/// What a scan's filter asks of this device's records about an entry at a copy's path or inode.
+pub trait Records {
+    /// The objects with a record here that the base's or the server's view has at this path.
+    fn at_path(&self, path: &[Name]) -> Vec<ObjectId>;
+    /// Every record at this inode, by its object, with the birth time it was made at.
+    fn at_inode(&self, dev: u64, ino: u64) -> Vec<(ObjectId, Option<Timestamp>)>;
+}
+
+/// The views and the rows, as `Selection::view` leaves them: what the full sync asks, of the whole tree,
+/// and an incremental round of the part it took, which holds every object either view may have along
+/// the path asked about.
+pub struct InView<'a, 'v> {
+    pub view: &'a View<'v>,
+    pub rows: &'a BTreeMap<ObjectId, Row>,
+}
+
+impl Records for InView<'_, '_> {
+    fn at_path(&self, path: &[Name]) -> Vec<ObjectId> {
+        [&self.view.base, &self.view.remote]
+            .iter()
+            .filter_map(|tree| tree.resolve(path))
+            .filter(|id| self.rows.contains_key(id))
+            .collect()
+    }
+
+    fn at_inode(&self, dev: u64, ino: u64) -> Vec<(ObjectId, Option<Timestamp>)> {
+        self.rows
+            .iter()
+            .filter(|(_, r)| (r.fp.dev, r.fp.ino) == (dev, ino))
+            .map(|(id, r)| (*id, r.fp.btime))
+            .collect()
+    }
+}
+
 /// A name on the server that this filesystem cannot hold: its bytes are refused, or another name here
 /// is the same name to it. Out of view, as if excluded, so that no sync here fails on it again, until
 /// the server's entry moves or, for a twin, the twin here has gone; then it comes down as anything this
@@ -296,13 +330,7 @@ fn held_only(base: &Tree, rows: &BTreeMap<ObjectId, Row>) -> Option<Tree> {
 /// Whether this inode is an object this device has a record of. A birth time that differs proves the
 /// number was reused.
 fn is_known(rows: &BTreeMap<ObjectId, Row>, st: &Stat) -> bool {
-    is_known_but(rows, st, None)
-}
-
-/// The same, but for the record of one object.
-fn is_known_but(rows: &BTreeMap<ObjectId, Row>, st: &Stat, but: Option<ObjectId>) -> bool {
-    rows.iter()
-        .any(|(id, r)| but != Some(*id) && is_its_record(r, st))
+    rows.values().any(|r| is_its_record(r, st))
 }
 
 fn is_its_record(row: &Row, st: &Stat) -> bool {
@@ -369,28 +397,43 @@ impl Selection {
         rows: &BTreeMap<ObjectId, Row>,
         seen: &mut Vec<SeenCopy>,
     ) -> bool {
+        self.leaves_out_by(path, st, &InView { view, rows }, seen)
+    }
+
+    /// The same, asking `records` what this device holds at a copy's path or inode, which is all that
+    /// needs the trees and the rows: the full sync answers from them whole, an incremental round from the
+    /// part of them it takes.
+    pub fn leaves_out_by(
+        &self,
+        path: &[Name],
+        st: &Stat,
+        records: &dyn Records,
+        seen: &mut Vec<SeenCopy>,
+    ) -> bool {
         if self
             .rules
             .excludes(path, st.file_type == FileType::Directory)
         {
             return true;
         }
-        if self.copies.is_empty() {
+        if !self.touches_a_copy(path, st) {
             return false;
         }
         // What a sync kept out of what this device held is read as gone from here, as it was when the
         // rule still covered it, by its own record too: that goes once the sync agrees.
         let own = self.copies.iter().find(|c| c.is(st)).and_then(|c| c.was);
-        let other = |id: &ObjectId| rows.contains_key(id) && own != Some(*id);
         // A name this device holds is not a copy's, whatever is at it now: leaving that out would read
         // what is held as deleted. It has a record if it came from the server in a sync not finished.
-        let held = |tree: &Tree| tree.resolve(path).is_some_and(|id| other(&id));
-        if held(&view.base) || held(&view.remote) {
+        if records.at_path(path).iter().any(|id| own != Some(*id)) {
             return false;
         }
         // Known, it has become something this device syncs, by a move onto a held name, say, and a
         // record of the copy it once was means nothing now.
-        let found = if is_known_but(rows, st, own) {
+        let known = records
+            .at_inode(st.dev, st.ino)
+            .iter()
+            .any(|(id, btime)| own != Some(*id) && birth_mark(*btime) == birth_mark(st.btime));
+        let found = if known {
             None
         } else if let Some(i) = self.copies.iter().position(|c| c.is(st)) {
             Some((i, true))
@@ -412,13 +455,46 @@ impl Selection {
         true
     }
 
+    /// Whether an entry is at the path or inode of a copy left by `cairn exclude`: the only entries for
+    /// which `leaves_out` asks anything of the records.
+    pub fn touches_a_copy(&self, path: &[Name], st: &Stat) -> bool {
+        self.copies.iter().any(|c| c.is(st) || c.path == path)
+    }
+
+    /// Whether where a folder is decides whether what is in it is in view: with rules by path, and with
+    /// folders excluded by identity, which take out of view whatever is moved into them. A folder the
+    /// server moves can then take everything in it out of view, or bring it in.
+    pub fn by_place(&self) -> bool {
+        !self.rules.is_empty() || !self.objects.is_empty()
+    }
+
+    /// Whether `leaves_out` asks the records about this entry: one at a copy's path or inode that no
+    /// rule leaves out.
+    pub fn asks_of_records(&self, path: &[Name], st: &Stat) -> bool {
+        self.touches_a_copy(path, st)
+            && !self
+                .rules
+                .excludes(path, st.file_type == FileType::Directory)
+    }
+
     /// What `leaves_out` says, without the trees: the same, but for an entry at a copy's name or inode
     /// that this device holds or knows, which `leaves_out` keeps in and this leaves out. For a scan that
     /// is compared whole with one `leaves_out` filtered: where the two differ, the scans do too.
     pub fn leaves_out_roughly(&self, path: &[Name], st: &Stat) -> bool {
         self.rules
             .excludes(path, st.file_type == FileType::Directory)
-            || self.copies.iter().any(|c| c.is(st) || c.path == path)
+            || self.touches_a_copy(path, st)
+    }
+
+    /// Whether following these sightings would move a copy's record off its inode, for something new at
+    /// its path, when the scan did not find that inode: right when the copy has gone, wrong when it is in a
+    /// folder a scan listing part of the tree did not list.
+    pub fn leaves_an_inode(&self, seen: &[SeenCopy]) -> bool {
+        seen.iter().any(|s| {
+            !s.by_inode
+                && self.copies[s.copy].ino != 0
+                && !seen.iter().any(|t| t.by_inode && t.copy == s.copy)
+        })
     }
 
     /// Bring the records up to date with a scan. Returns whether any changed.
