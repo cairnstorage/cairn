@@ -1,6 +1,7 @@
 //! What was deleted, and bringing it back: the tray's "Recently deleted", `cairn deleted` and
-//! `cairn undelete`. Read from the journal, as the conflict inbox is, until the server keeps a trash of
-//! its own (PLAN.md, milestone 4).
+//! `cairn undelete`. The list is the server's own, from the index of its journal it keeps
+//! (`feature::DELETED`); from a server before it, and to bring something back, the journal is read back
+//! here into an [`Index`], as the conflict inbox is.
 //!
 //! A delete is the unlink that leaves an object with no entry. The server keeps that object's last
 //! state, and `Op::Link` brings it back as itself, so bringing something back reverts nothing and
@@ -14,7 +15,8 @@ use crate::scan::display_path;
 use anyhow::{anyhow, bail, Result};
 use cairn_failpoint::hit;
 use cairn_protocol::local::{DeletedItem, UndeletedItem};
-use cairn_protocol::wire::{Change, CommitRequest, CommitResponse};
+use cairn_protocol::web::DeletedEntry;
+use cairn_protocol::wire::{feature, Change, CommitRequest, CommitResponse};
 use cairn_protocol::{Content, Link, Name, ObjectId, ObjectKind, Op, OpId};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -550,6 +552,50 @@ fn size_of(c: &Content) -> u64 {
     }
 }
 
+/// What was deleted in the last `days` days and is still deleted, newest first, as the local API
+/// carries it, and the journal's sequence it is as of. The server's own list where it keeps one, which
+/// reads nothing of the journal here: a root's whole history is too much to read again each time
+/// something is deleted. From a server before it, the journal replayed, into `cache`'s index if given.
+pub fn list(config: &Config, days: u32, cache: Option<&Cache>) -> Result<(u64, Vec<DeletedItem>)> {
+    let client = Client::new(config, Retries::Short)?;
+    if client.has(feature::DELETED) {
+        let list = client.deleted(days)?;
+        return Ok((list.head, list.items.iter().map(from_server).collect()));
+    }
+    let since = days_ago(days);
+    let listed = |index: &mut Index| {
+        let items = index.list(since).iter().map(Deleted::item).collect();
+        Ok((index.head, items))
+    };
+    match cache {
+        Some(cache) => cache.with_client(&client, |index| listed(index)),
+        None => {
+            let mut index = Index::new();
+            index.update(&client)?;
+            listed(&mut index)
+        }
+    }
+}
+
+/// An item of the server's list, as the local API carries it.
+fn from_server(e: &DeletedEntry) -> DeletedItem {
+    DeletedItem {
+        id: e.object.to_string(),
+        seq: e.seq,
+        time: e.time,
+        device_name: e.device_name.clone(),
+        path: if e.path.is_empty() {
+            e.display.clone()
+        } else {
+            format!("{}/{}", e.path, e.display)
+        },
+        kind: e.kind,
+        bytes: e.size,
+        files: e.files,
+        folder_gone: e.folder_gone,
+    }
+}
+
 /// The index of this root's journal, replayed from the start.
 pub fn index(config: &Config) -> Result<Index> {
     let client = Client::new(config, Retries::Short)?;
@@ -695,8 +741,9 @@ pub fn days_ago(days: u32) -> i64 {
     now - i64::from(days) * 86_400
 }
 
-/// A daemon's index, kept between the requests of a person going through the list and bringing
-/// things back, and let go once nobody has asked for [`KEEP`]: it holds every object of the root.
+/// A daemon's index, kept between the requests of a person bringing things back, and listing them
+/// from a server before `feature::DELETED`, and let go once nobody has asked for [`KEEP`]: it holds
+/// every object of the root.
 pub struct Cache {
     slot: Arc<Mutex<Option<(Instant, Index)>>>,
 }
@@ -723,17 +770,25 @@ impl Cache {
         config: &Config,
         f: impl FnOnce(&mut Index, &Config) -> Result<T>,
     ) -> Result<T> {
+        let client = Client::new(config, Retries::Short)?;
+        self.with_client(&client, |index| f(index, config))
+    }
+
+    fn with_client<T>(
+        &self,
+        client: &Client,
+        f: impl FnOnce(&mut Index) -> Result<T>,
+    ) -> Result<T> {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let fresh = slot.is_none();
         let (used, index) = slot.get_or_insert_with(|| (Instant::now(), Index::new()));
         *used = Instant::now();
-        let client = Client::new(config, Retries::Short)?;
-        if let Err(e) = index.update(&client) {
+        if let Err(e) = index.update(client) {
             // Half replayed is no index: the next request starts again.
             *slot = None;
             return Err(e);
         }
-        let out = f(index, config);
+        let out = f(index);
         if fresh {
             let weak = Arc::downgrade(&self.slot);
             std::thread::spawn(move || loop {

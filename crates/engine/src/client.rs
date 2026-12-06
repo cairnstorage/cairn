@@ -331,6 +331,9 @@ pub struct Client {
     note_groups: bool,
     /// The namespace's name now, as the server said when this client was made.
     folder: Option<String>,
+    /// What the server does beyond what every server of the protocol does, as it said when this client
+    /// was made (`wire::feature`).
+    features: Vec<String>,
     /// How hard a request the network failed is tried again.
     retries: Retries,
     /// How many times a request was tried again, for the sync's report.
@@ -367,6 +370,7 @@ impl Client {
         client.access = info.access;
         client.note_groups = info.note_groups;
         client.folder = info.folder;
+        client.features = info.features;
         Ok(client)
     }
 
@@ -392,6 +396,11 @@ impl Client {
     /// client asked by, where the namespace was renamed. `None` from a server before renaming.
     pub fn folder(&self) -> Option<&str> {
         self.folder.as_deref()
+    }
+
+    /// Whether the server said it has this feature, one of `wire::feature`'s, when this client was made.
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
     }
 
     /// What this token may do here, as the server said when this client was made.
@@ -447,6 +456,7 @@ impl Client {
             access: None,
             note_groups: false,
             folder: None,
+            features: Vec::new(),
             retries,
             retried: Arc::new(AtomicU64::new(0)),
         };
@@ -818,6 +828,17 @@ impl Client {
             Err(e) if not_there(&e) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// What was deleted in the last `days` days and is still deleted, from the server's own index of
+    /// its journal: ask [`Client::has`] `feature::DELETED` first, as a server before it leaves out what
+    /// a client's list needs.
+    pub fn deleted(&self, days: u32) -> Result<cairn_protocol::web::DeletedList> {
+        self.get_json(
+            "listing what was deleted",
+            "client.deleted",
+            &format!("/deleted?days={days}"),
+        )
     }
 
     /// Of these revisions, those the folder's retention gave up, each with when, in seconds since the

@@ -137,6 +137,7 @@ every client must speak. A server before features sends none.
 | `thumbs` | `B/thumb/{object}` thumbnails, and a client's own sent there [Thumbnails](#thumbnails) |
 | `resumable` | `PUT /file` resumable as the IETF's resumable uploads draft says [Resumable uploads](#resumable-uploads) |
 | `retention` | A folder may keep less than its whole history: `/retention` and `/pruned` and revisions answered as given up [Retention](#retention) |
+| `deleted` | `GET /deleted` says of each item whether its folder is deleted too, and the sequence the list is as of: a client lists Recently deleted from it, not from the journal [Web](#web) |
 
 A request for something a server does not have is answered 404 or 405: a client that did not ask first takes
 it as not there, never as an error to try again.
@@ -384,10 +385,12 @@ too low, 404 as above, 409 a commit refused because the tree is not as the reque
 over 64 MiB, 507 a full disk.
 
 **Deleted.** `GET /v1/ns/{ns}/deleted?days=D` lists what is still deleted of what was deleted in the last `D`
-days 30 if not given: `{items, complete}` newest first, each `{object, kind, display, path, seq, time, user?,
-device_name size, files}`, where `path` is the folder it was in, as it is now, and a folder deleted in one
-commit with what was in it is one item, `files` and `size` counting what it held. The server answers it from an
-index of the whole journal kept in memory, so `complete` is true. `POST
+days 30 if not given: `{items, complete, head}` newest first, each `{object, kind, display, path, seq, time,
+user?, device_name size, files, folder_gone}`, where `path` is the folder it was in, as it is now, and a folder
+deleted in one commit with what was in it is one item, `files` and `size` counting what it held.
+`folder_gone` is true when the folder it was in is deleted too, and `head` is the journal's sequence the list
+is as of, both since feature `deleted` The server answers it from an index of the whole journal kept in
+memory, so `complete` is true. `POST
 /v1/ns/{ns}/undelete` with `{objects}` brings each back in one commit, as `cairn undelete` does: to the entry it
 last had, a deleted folder above it first, what was deleted with a folder with it, and to `name (conflict
 restored seq N).ext` where the name is taken. It answers `{seq, items}`, each `{object, display, path,
@@ -500,7 +503,7 @@ over.
 | `pause` `resume` | `done` once kept in `.cairn/paused` so a pause outlives a kill; while paused no sync starts, the state is `paused` and `paused_since` is set, and on resume a full sync runs at once |
 | `conflicts` | `conflicts { open }` each with its copy and the version it competes with as paths on this device when they are here. The daemon reads it from its base, the server's tree at its cursor, brought up to the head by the journal since, and for each copy still there the commit that made it, never the whole journal; still, it is asked when a person looks, not polled |
 | `update_now` | `done` at once: the daemon's updater asks the feed and installs what it offers whatever the policy (Updates, below), and the status's `update` says how it went |
-| `deleted { days }` | `deleted { head, items }` - what was deleted in the last `days` 30 if not given and is still deleted, newest first, each `{ id, seq, time, device_name, path, kind, bytes, files, folder_gone }` A folder is listed once, with `files` and `bytes` of what went with it, and what it held is not listed apart. The daemon replays the journal into an index of every object's kind, size and entries, with no bodies, keeps it for 10 minutes after the last request and takes only what is new to answer the next |
+| `deleted { days }` | `deleted { head, items }` - what was deleted in the last `days` 30 if not given and is still deleted, newest first, each `{ id, seq, time, device_name, path, kind, bytes, files, folder_gone }` A folder is listed once, with `files` and `bytes` of what went with it, and what it held is not listed apart. The daemon asks the server's `GET /deleted` where it names `deleted`, reading nothing of the journal; from a server before it, it replays the journal into an index of every object's kind, size and entries, with no bodies, as `undelete` does, keeps it for 10 minutes after the last request and takes only what is new to answer the next |
 | `undelete { ids }` | `undeleted { seqs, items, already }` then a sync: each item `{ id, path, was, renamed, objects }` `already` names what was asked for but is not deleted now. `error` if nothing came back |
 | `sign_in_link` | `sign_in_link { url }` the server's page at this root's folder, signed in as its token once within two minutes (Web, "Signing in"), which the tray's Open in browser opens; an `error` if the server cannot say, and the tray then opens the page as it is |
 | `badges { folder }` | `badges { folder, badge, entries }` - what a file manager shows on the folder, `folder` relative to the root with `/` between names `""` the root, and on each entry of it, `[{ name, badge }]` A badge is `synced` `syncing` `warning` or `error` (Badges, below); an entry this device does not sync is left out, and `badge` is `null` for a folder it does not sync or that is not there |

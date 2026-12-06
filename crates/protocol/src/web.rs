@@ -274,6 +274,10 @@ pub struct DeletedEntry {
     pub size: u64,
     /// For a folder, the files deleted with it.
     pub files: u64,
+    /// The folder it was in is deleted too, and comes back with it. Absent, false, from a server
+    /// before `feature::DELETED`, which does not say.
+    #[serde(default)]
+    pub folder_gone: bool,
 }
 
 /// `GET /v1/ns/{ns}/deleted`.
@@ -282,6 +286,9 @@ pub struct DeletedList {
     pub items: Vec<DeletedEntry>,
     /// False when the journal was read back only part of the way to the time asked for.
     pub complete: bool,
+    /// The journal's sequence the list is as of. Absent, 0, from a server before `feature::DELETED`.
+    #[serde(default)]
+    pub head: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

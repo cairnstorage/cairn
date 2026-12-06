@@ -3169,7 +3169,7 @@ fn the_daemon_moves_a_state_of_an_older_layout_and_goes_on_syncing() {
 /// restart, and brings it back when asked, then syncs it here and everywhere.
 #[test]
 fn a_daemon_lists_what_was_deleted_across_a_restart_and_brings_it_back() {
-    let (_sb, _s, a, b) = pair("daemon-deleted");
+    let (_sb, mut server, a, b) = pair("daemon-deleted");
     a.write("keep", "k");
     a.write("d/f", "deleted elsewhere");
     a.synced();
@@ -3203,6 +3203,18 @@ fn a_daemon_lists_what_was_deleted_across_a_restart_and_brings_it_back() {
     });
     let again = ask(r#"{"op":"deleted","days":7}"#);
     assert_eq!(again["items"], first["items"], "the same after a restart");
+    // A server before it names no `deleted`: the daemon reads the journal back, and lists the same.
+    server.set_env(vec![(
+        "CAIRN_FP_UNSUPPORTED".into(),
+        "server.features".into(),
+    )]);
+    server.restart();
+    let journal = ask("deleted");
+    assert_eq!(
+        journal["items"], first["items"],
+        "from the journal: {journal}"
+    );
+    assert_eq!(journal["head"], first["head"], "{journal}");
 
     let id = items[0]["id"].as_str().unwrap();
     let done = ask(&format!(r#"{{"op":"undelete","ids":["{id}"]}}"#));

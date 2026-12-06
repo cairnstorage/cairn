@@ -16,6 +16,7 @@ const FEATURES: &[&str] = &[
     "thumbs",
     "resumable",
     "retention",
+    "deleted",
 ];
 
 fn token(server: &Server) -> String {

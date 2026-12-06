@@ -298,6 +298,7 @@ fn features() -> Vec<String> {
         f::THUMBS,
         f::RESUMABLE,
         f::RETENTION,
+        f::DELETED,
     ]
     .into_iter()
     .filter(|name| !cairn_failpoint::unsupported(&format!("server.{name}")))

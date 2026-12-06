@@ -408,12 +408,15 @@ impl Replayed {
                 device_name: self.names[g.device as usize].clone(),
                 size,
                 files,
+                folder_gone: g.link.parent != ObjectId::ROOT
+                    && self.gone.contains_key(&g.link.parent),
             });
         }
         items.sort_by(|a, b| b.seq.cmp(&a.seq).then_with(|| a.display.cmp(&b.display)));
         w::DeletedList {
             items,
             complete: true,
+            head: self.seq,
         }
     }
 }

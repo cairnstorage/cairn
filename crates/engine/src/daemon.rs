@@ -468,15 +468,11 @@ fn handler(
     let made = Mutex::new(BTreeMap::new());
     Arc::new(move |request: Request| match request {
         Request::Deleted { days } => {
-            let since = crate::deleted::days_ago(days.unwrap_or(DEFAULT_DELETED_DAYS));
-            let listed = read_config(&root).and_then(|config| {
-                deleted.with(&config, |index, _| Ok((index.head, index.list(since))))
-            });
+            let days = days.unwrap_or(DEFAULT_DELETED_DAYS);
+            let listed = read_config(&root)
+                .and_then(|config| crate::deleted::list(&config, days, Some(&deleted)));
             match listed {
-                Ok((head, list)) => Reply::Deleted {
-                    head,
-                    items: list.iter().map(|d| d.item()).collect(),
-                },
+                Ok((head, items)) => Reply::Deleted { head, items },
                 Err(e) => Reply::Error {
                     text: format!("cannot list what was deleted: {e:#}"),
                 },

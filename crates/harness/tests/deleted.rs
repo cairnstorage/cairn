@@ -314,3 +314,80 @@ fn an_id_that_names_nothing_deleted_is_refused_and_changes_nothing() {
     );
     assert_eq!(head(&a), at);
 }
+
+/// The list is the server's own, from the index of its journal it keeps: listing reads nothing of the
+/// journal, which on a root with a long history is gigabytes each time something is deleted. From a
+/// server before it, the journal read back here gives the same list.
+#[test]
+fn the_list_is_the_server_s_and_reads_no_journal_and_a_server_before_it_gives_the_same() {
+    let (_sb, mut server, a, b) = pair("deleted-server");
+    // Not all of the tree, which a sync would take for a disk not mounted.
+    a.write("keep", "k");
+    a.write("d/f", "f");
+    a.write("d/g", "gg");
+    a.write("d/sub/h", "hhh");
+    a.write("e/x", "x");
+    a.synced();
+    b.synced();
+    fs::remove_file(b.path("d/f")).unwrap();
+    b.synced();
+    a.synced();
+    fs::remove_dir_all(a.path("d")).unwrap();
+    fs::remove_file(a.path("e/x")).unwrap();
+    a.synced();
+
+    let parse = |run: Run| -> Vec<serde_json::Value> {
+        let mut list: Vec<serde_json::Value> = run
+            .stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+            .collect();
+        // Deleted in one commit, they may come in either order.
+        list.sort_by(|x, y| {
+            x["seq"]
+                .as_u64()
+                .cmp(&y["seq"].as_u64())
+                .reverse()
+                .then(id(x).cmp(&id(y)))
+        });
+        list
+    };
+    // Killed at the first page of the journal it would read: it reads none.
+    let never = [("CAIRN_FP_CRASH", "deleted.page")];
+    let from_server = parse(a.cairn_env(&["deleted", "--json"], &never).expect_ok());
+    assert_eq!(from_server.len(), 3, "{from_server:#?}");
+    let d = only(&from_server, "d");
+    assert_eq!(
+        (d["kind"].as_str(), d["files"].as_u64(), d["bytes"].as_u64()),
+        (Some("dir"), Some(2), Some(5))
+    );
+    assert_eq!(d["folder_gone"], false);
+    let f = only(&from_server, "d/f");
+    assert_eq!(
+        (f["device_name"].as_str(), f["bytes"].as_u64()),
+        (Some("b"), Some(1))
+    );
+    assert_eq!(f["folder_gone"], true);
+    let x = only(&from_server, "e/x");
+    assert_eq!(x["folder_gone"], false);
+
+    // A server before it names no `deleted`: the journal is read, and lists the same.
+    server.set_env(vec![(
+        "CAIRN_FP_UNSUPPORTED".into(),
+        "server.features".into(),
+    )]);
+    server.restart();
+    let read = a.cairn_env(&["deleted", "--json"], &never);
+    assert!(!read.ok(), "the journal was not read: {}", read.text());
+    assert_eq!(
+        parse(a.cairn(&["deleted", "--json"]).expect_ok()),
+        from_server
+    );
+
+    // Brought back by an ID the server listed.
+    a.cairn(&["undelete", &id(&f)]).expect_ok();
+    assert_eq!(a.read("d/f"), b"f");
+    assert!(!a.exists("d/g"));
+    b.synced();
+    converge(&[&a, &b]);
+}

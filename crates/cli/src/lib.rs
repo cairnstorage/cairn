@@ -1341,11 +1341,10 @@ fn run_inner() -> Result<u8> {
             update_command(what.unwrap_or(UpdateCommand::Status { json: false }))
         }
         Command::Deleted { days, json } => {
-            let index = deleted::index(&open_config(&find_root(cli.root)?)?)?;
-            let list = index.list(deleted::days_ago(days));
+            let (_, list) = deleted::list(&open_config(&find_root(cli.root)?)?, days, None)?;
             for d in &list {
                 if json {
-                    json_line(&d.item())?;
+                    json_line(d)?;
                     continue;
                 }
                 let what = match d.kind {
@@ -1369,8 +1368,8 @@ fn run_inner() -> Result<u8> {
                     d.seq,
                     date_time(d.time),
                     d.device_name,
-                    display_path(&d.path),
-                    d.object
+                    d.path,
+                    d.id
                 );
             }
             if !json && list.is_empty() {

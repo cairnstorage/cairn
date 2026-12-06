@@ -1715,9 +1715,21 @@ fn export_and_restore_refuse_what_retention_removed_unless_told_to_skip_it() {
         one.text()
     );
 
-    // Past its trash period, as the server's clock goes, a delete is listed no more nor brought back.
+    // Past its trash period, as the server's clock goes, a delete is listed no more nor brought back:
+    // by the server's list, and by the journal read back from a server before it.
+    let server_ahead = format!("server.clock_ahead={}", 4 * DAY);
     let ahead = format!("client.clock_ahead={}", 4 * DAY);
     let env = [("CAIRN_FP_TUNE", ahead.as_str())];
+    st.server
+        .set_env(vec![("CAIRN_FP_TUNE".into(), server_ahead.clone())]);
+    st.server.restart();
+    let listed = st.a.cairn(&["deleted"]).expect_ok();
+    assert!(!listed.stdout.contains("gone.txt"), "{}", listed.text());
+    st.server.set_env(vec![
+        ("CAIRN_FP_TUNE".into(), server_ahead),
+        ("CAIRN_FP_UNSUPPORTED".into(), "server.features".into()),
+    ]);
+    st.server.restart();
     let listed = st.a.cairn_env(&["deleted"], &env).expect_ok();
     assert!(!listed.stdout.contains("gone.txt"), "{}", listed.text());
     let back =

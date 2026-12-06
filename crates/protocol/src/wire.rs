@@ -61,6 +61,9 @@ pub mod feature {
     pub const RESUMABLE: &str = "resumable";
     /// A folder may keep less than its whole history: `B/retention`, and revisions marked pruned.
     pub const RETENTION: &str = "retention";
+    /// `GET B/deleted` says of each item whether its folder is deleted too, and the sequence the list
+    /// is as of: a client's Recently deleted asks it rather than replaying the journal.
+    pub const DELETED: &str = "deleted";
 }
 
 /// What a user may do in a namespace, which a person knows as a folder: each level holds the one
