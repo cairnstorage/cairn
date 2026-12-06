@@ -47,11 +47,15 @@ pub struct RootView {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
-    /// `synced`, `partial`, `paused` or `error`; empty while it starts.
+    /// How its last sync ended: `synced`, `partial`, `paused` or `error`; [`STARTING`] until the first
+    /// sync since it started ends, or empty from a daemon from before that. [`DaemonStatus::starting`].
     pub state: String,
     pub detail: Option<String>,
+    /// When its last sync ended, and its last whose every change got through, `state` `synced`: from
+    /// its start what the daemon before it wrote, so that a restart is no sync lost.
     pub last_sync: Secs,
     pub last_synced: Secs,
+    /// The server's sequence this device's tree is synced to: from its start the one its state rests on.
     pub head: u64,
     pub syncs: u64,
     pub watched: usize,
@@ -103,6 +107,17 @@ pub struct DaemonStatus {
 
 pub const MAX_NOT_APPLIED: usize = 200;
 pub const MAX_RECENT: usize = 100;
+
+/// [`DaemonStatus::state`] from a daemon's start until its first sync ends: `head`, `last_sync` and
+/// `last_synced` are then what it had before, and the device is catching up, not new.
+pub const STARTING: &str = "starting";
+
+impl DaemonStatus {
+    /// No sync of this daemon has ended yet: [`STARTING`], or empty from a daemon from before it.
+    pub fn starting(&self) -> bool {
+        self.state.is_empty() || self.state == STARTING
+    }
+}
 
 /// What part of a sync is running. A reader that meets a part it does not know shows it as
 /// [`Phase::Other`].

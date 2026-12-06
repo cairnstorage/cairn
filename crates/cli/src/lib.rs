@@ -594,11 +594,7 @@ const MAX_SKIPS_SHOWN: usize = 20;
 fn print_daemon(s: &cairn_engine::daemon::Status) {
     let state = format!(
         "{}{}",
-        if s.state.is_empty() {
-            "starting"
-        } else {
-            &s.state
-        },
+        if s.starting() { "starting" } else { &s.state },
         s.detail
             .as_ref()
             .map_or(String::new(), |d| format!(" ({d})"))
@@ -606,9 +602,9 @@ fn print_daemon(s: &cairn_engine::daemon::Status) {
     outln!(
         "daemon: running as process {}, {}; last sync {}, last fully synced {}; {} folders watched",
         s.pid,
-        match (s.syncing, s.state.is_empty()) {
+        match (s.syncing, s.starting()) {
             (false, _) => state,
-            (true, true) => "syncing now, its first sync".to_string(),
+            (true, true) => "syncing now, its first sync since it started".to_string(),
             (true, false) => format!("syncing now, after a sync that ended {state}"),
         },
         if s.last_sync == 0 {

@@ -124,7 +124,7 @@ pub fn light(view: &RootView, _now: Secs) -> Light {
     if s.paused_since.is_some() {
         return Light::Paused;
     }
-    if s.syncing || s.state.is_empty() {
+    if s.syncing || s.starting() {
         return Light::Syncing;
     }
     if s.state == "partial" || s.waiting.is_some() || s.unwatched > 0 {
@@ -163,7 +163,7 @@ pub fn headline(view: &RootView, now: Secs) -> String {
     }
     let detail = |d: &Option<String>, or: &str| d.clone().unwrap_or_else(|| or.to_string());
     match s.state.as_str() {
-        "" => "starting".into(),
+        _ if s.starting() => "starting".into(),
         "error" => format!("sync failed: {}", detail(&s.detail, "see its log")),
         "paused" => match s.paused_since {
             Some(t) => format!("paused by you since {}", when(t)),

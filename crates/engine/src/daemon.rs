@@ -344,13 +344,43 @@ fn report_progress(live: Arc<Live>, hub: Arc<Hub>, say: Option<fn(&str)>) {
     }
 }
 
-/// What a daemon said before it was restarted: the last changes it made are still the last ones.
-fn previous_recent(path: &Path) -> Vec<cairn_protocol::local::Activity> {
-    std::fs::read(state_file(path))
+/// What a daemon knows as it starts, until its first sync ends: the sequence its state rests on, and
+/// from what the daemon before it wrote, the last changes it made and when it last synced and last fully
+/// synced, all still true. A restart, for an update or a reboot, is then a device catching up, not one
+/// that has never synced: its first sync took 43 minutes on a hard disk of 965,000 entries, and a
+/// status with head 0 meanwhile could not tell a device behind the server from one that lost something.
+fn started_status(path: &Path) -> Status {
+    let before = std::fs::read(state_file(path))
         .ok()
         .and_then(|b| serde_json::from_slice::<Status>(&b).ok())
-        .map(|s| s.recent)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut status = Status {
+        state: cairn_protocol::local::STARTING.into(),
+        recent: before.recent,
+        ..Status::default()
+    };
+    // This root's, and not one made since at the same path.
+    let Ok(id) = read_root_id(path) else {
+        return status;
+    };
+    if before.root_id == id {
+        status.head = before.head;
+        status.last_sync = before.last_sync;
+        status.last_synced = before.last_synced;
+    }
+    // The state is the truth, after a `cairn sync` while no daemon ran or a daemon killed in a sync.
+    // Read beside any sync, and a state of another layout, which the first sync moves, is not read.
+    let cursor = || -> Result<Option<u64>> {
+        let state = crate::state::State::open_to_read(&crate::root::state_file_at(path))?;
+        if state.get(crate::state::KEY_ROOT_ID)?.as_deref() != Some(id.as_str()) {
+            return Ok(None);
+        }
+        Ok(Some(state.cursor()?))
+    };
+    if let Ok(Some(head)) = cursor() {
+        status.head = head;
+    }
+    status
 }
 
 const PAUSED_DETAIL: &str =
@@ -995,9 +1025,8 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
         pid: std::process::id(),
         root: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
         version: crate::update::running_version(),
-        recent: previous_recent(path),
         update: updater.status(),
-        ..Status::default()
+        ..started_status(path)
     };
     let mut was_paused: Option<i64> = None;
     let mut said: BTreeSet<String> = BTreeSet::new();

@@ -532,7 +532,11 @@ changed is planned again from the journal once, and then reported. `cairn delete
 do the same without a daemon, and `cairn ask` sends any request as JSON:
 `cairn ask '{"op":"undelete","ids":["..."]}'`
 
-A malformed request gets an `error { text }` The status adds only fields with defaults, so a reader of
+A malformed request gets an `error { text }` The status's `state` is how the daemon's last sync ended,
+`synced` `partial` `paused` or `error` or `starting` until its first sync since it started ends, empty
+from an older daemon; from its start `head` is the sequence its state rests on, and `last_sync` and
+`last_synced` (its last sync whose every change got through) are what the daemon before it wrote, so a
+restart reads as a device catching up, not one never synced. The status adds only fields with defaults, so a reader of
 an older file keeps working: `recent` lists the last 100 changes the daemon sent `up` or applied
 `down` as `added` `changed` `metadata` (a file's or a link's alone; a folder's goes unlisted), `moved`
 with `to` `removed` (a folder once) or `conflict` newest first, and outlives a restart; `syncing` is true while a sync runs, on the socket only, as

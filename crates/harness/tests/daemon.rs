@@ -3032,6 +3032,101 @@ fn a_long_sync_says_how_far_it_has_got_and_a_stuck_one_says_so() {
     );
 }
 
+/// A daemon started again says from its start what it had: `starting` until its first sync ends, the
+/// sequence its state rests on, and when it last synced and last fully synced. p1win's first sync after
+/// an update took 43 minutes, and its status meanwhile said state "", head 0 and never fully synced,
+/// which the deployment checker could not tell from a device that had lost something.
+#[test]
+fn a_restarted_daemon_says_what_it_had_until_its_first_sync_ends() {
+    let (sb, _s, a, b) = pair("d-restart");
+    a.write("one", "1");
+    let mut da = Daemon::events_only(&a);
+    da.wait_state("synced");
+    da.wait_rest();
+    let before = da.status();
+    let head = before["head"].as_u64().unwrap();
+    assert!(
+        head > 0 && before["last_synced"].as_i64().unwrap() > 0,
+        "{before}"
+    );
+    da.kill();
+
+    // While no daemon runs, a change from the other device is synced here by a person: the state now
+    // rests on a later sequence than the daemon wrote.
+    b.sync().expect_ok();
+    b.write("two", "2");
+    b.sync().expect_ok();
+    a.sync().expect_ok();
+    let cursor: u64 = {
+        let conn = rusqlite::Connection::open(a.path(".cairn/state.sqlite")).unwrap();
+        let text: String = conn
+            .query_row("SELECT value FROM kv WHERE key = 'cursor'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        text.parse().unwrap()
+    };
+    assert!(cursor > head, "{cursor} {before}");
+
+    // Started again with its first sync held: asked meanwhile, it says what it had.
+    let gate = sb.path("gate");
+    std::fs::create_dir(&gate).unwrap();
+    let pause = format!("daemon.sync:{}", gate.display());
+    let da = Daemon::start_env(
+        &a,
+        &["--reconcile-secs", DAY],
+        &[("CAIRN_FP_PAUSE", &pause)],
+    );
+    let log = da.log.clone();
+    let mut seen = serde_json::Value::Null;
+    wait_for(
+        "the new daemon to answer with its first sync held",
+        &log,
+        || {
+            let run = a.cairn(&["ask", "status"]);
+            let v: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap_or_default();
+            if v["syncing"] == true {
+                seen = v;
+                return true;
+            }
+            false
+        },
+    );
+    assert_ne!(seen["pid"], before["pid"], "{seen}");
+    assert_eq!(seen["state"], "starting", "{seen}");
+    assert_eq!(seen["head"], cursor, "{seen}");
+    assert_eq!(seen["last_sync"], before["last_sync"], "{seen}");
+    assert_eq!(seen["last_synced"], before["last_synced"], "{seen}");
+    assert_eq!(seen["syncs"], 0, "{seen}");
+    // In words, and as the deployment checker asks: `--all`, which runs no sync of its own.
+    let status = a.cairn(&["status", "--all"]).expect_ok();
+    assert!(
+        status
+            .stdout
+            .contains("syncing now, its first sync since it started")
+            && !status.stdout.contains("never"),
+        "{}",
+        status.text()
+    );
+    let all = json(&a.cairn(&["status", "--all", "--json"]).expect_ok());
+    assert_eq!(all[0]["daemon"]["state"], "starting", "{all}");
+    assert_eq!(all[0]["daemon"]["head"], cursor, "{all}");
+
+    std::fs::write(gate.join("go"), b"").unwrap();
+    // The file is the old daemon's until the new one's first sync ends.
+    wait_for("the new daemon's first sync to end", &log, || {
+        let s = da.status();
+        s["pid"] == seen["pid"] && s["state"] == "synced"
+    });
+    let after = da.status();
+    assert!(
+        after["head"].as_u64().unwrap() >= cursor
+            && after["last_synced"].as_i64() > before["last_synced"].as_i64()
+            && after["syncs"].as_u64().unwrap() >= 1,
+        "{after}"
+    );
+}
+
 /// A mode or a time changed elsewhere is listed where it arrives, as where it was made: as metadata,
 /// not as an edit, and not left out.
 #[test]
