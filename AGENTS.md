@@ -33,6 +33,9 @@ on the owner's own trees and machines.
 - **A test on a real user's account sets its own `CAIRN_USER_DIR`** for every `cairn` and tray it runs:
   `cairn init` and a starting daemon add their root to that user's list of roots, which the tray and
   `cairn status --all` show, so a scratch root made without it shows up to the person whose machine it is.
+- **A session deletes its scratch in /var/tmp when it ends**, keeping only what shows a bug it found, its
+  path in the history note: a test tree or sweep runs to tens of GB, and the development machine empties
+  /var/tmp/cairn-* of what has gone untouched for 7 days, so what must outlast that goes elsewhere.
 - **The filesystem is the hard part, so it comes first**: follow PLAN.md milestone order, and do not
   start the UI or another platform while the Linux engine's exit criteria are unmet. macOS and
   Windows, the tray on them, Explorer's badges, updates, accounts, the web interface and the phone apps are
