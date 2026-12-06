@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.37 2026-12-06
+
+**Fixed:**
+
+- A daemon that has just started, after an update or a reboot, says from its start the sequence this device is
+  synced to and when it last fully synced, and that it is `starting`, until its first sync ends. It said nothing
+  of either until then, which on a hard disk of 965,000 entries took 43 minutes: `cairn status`, the tray and
+  anything reading `cairn status --all --json` saw a device never synced rather than one catching up.
+
 ## 0.1.36 2026-12-06
 
 **Fixed:**

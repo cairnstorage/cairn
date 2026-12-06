@@ -9,7 +9,7 @@ the server's users and web interface, macOS and Windows, and the comparison each
 The longer README it was cut from, with the measurements and superseded steps, stays in the maintainer's
 checkout: history/2026-12/2026-12-01-0042-readme-doc-as-it-stood-35-kb.md
 
-**Status: 0.1.36, early.** Clients for Linux x86_64 and aarch64, macOS and Windows, with only Linux in CI; the
+**Status: 0.1.37, early.** Clients for Linux x86_64 and aarch64, macOS and Windows, with only Linux in CI; the
 server on Linux. Users with folders of their own and shared ones, read-only or not; a web interface in the server
 with shares of any file or folder and public links, passwords, devices paired by a code, thumbnails, resumable
 uploads and each folder's retention; on Windows each file's state on its icon in Explorer; and phone apps for
