@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.36 2026-12-06
+
+**Fixed:**
+
+- Recently deleted, in the tray and `cairn deleted`, is the server's own list, read in one request. A daemon
+  read the root's whole history back to make it, and again at the first delete after ten quiet minutes: on a
+  root of 133,870 changes about 1.5 GB each time. The server keeps that list from its own index of the
+  history, and since this release says in it whether each item's folder is deleted too, as the feature
+  `deleted`. From a server before it, and to bring something back, the client reads the history as before.
+
 ## 0.1.35 2026-12-03
 
 **Fixed:**
