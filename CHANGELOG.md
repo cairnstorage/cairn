@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.38 2026-12-09
+
+**Fixed:**
+
+- A Mac no longer reads and hashes its whole tree again after each restart. macOS numbers each volume in the
+  order it mounts them, so a restart can give the one a root is on another number, and every file's record held
+  the old one: the first sync after a restart read every file, 1.8 TiB in 44 minutes to an hour and 21 on the
+  Macs that found it, at a full load. The root's own record says which number its volume had, and the same
+  folder found on another number is taken as the same volume. Linux volumes that can be renumbered, a btrfs
+  subvolume or a device-mapper volume, are covered alike.
+- On macOS, and on Linux filesystems without leases (NFS, SMB, FUSE), a file a program has emptied and still has
+  open to write waits for it however long it takes, as it already did on Linux's own filesystems and on Windows:
+  every process's open files are looked at for it. It waited 2 s, so a program that stalled longer between
+  emptying a file and writing it again had the empty file sent, until its next write.
+
 ## 0.1.37 2026-12-06
 
 **Fixed:**
