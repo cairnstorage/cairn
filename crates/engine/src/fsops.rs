@@ -785,13 +785,22 @@ impl WriteWatch {
     }
 
     fn read(&mut self) {
+        use rustix::buffer::spare_capacity;
         use rustix::event::kqueue::{kevent, Event, EventFilter};
         let mut events: Vec<Event> = Vec::with_capacity(64);
         loop {
             events.clear();
+            // Into the spare capacity: a `&mut Vec` is taken at its length, none once cleared, and
+            // kevent would return no event ever.
             // SAFETY: every filter's descriptor is held open in `held`.
-            let got =
-                unsafe { kevent(&self.kq, &[], &mut events, Some(std::time::Duration::ZERO)) };
+            let got = unsafe {
+                kevent(
+                    &self.kq,
+                    &[],
+                    spare_capacity(&mut events),
+                    Some(std::time::Duration::ZERO),
+                )
+            };
             match got {
                 Ok(0) => return,
                 Ok(_) => {
@@ -1472,6 +1481,87 @@ mod tests {
             .unwrap();
         assert_eq!(seen_writing(read.as_fd()), Some(true));
         drop((appending, other));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A placed file's watch lets its own rename into place through, and sees each thing that can be
+    /// done to the file after: a write from another descriptor, keeping the size, a new size, a mode,
+    /// times put back, an xattr, a mapping made, a read-only one too. A number let go of and taken again
+    /// starts untouched.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_watch_sees_whatever_is_done_to_a_placed_file_but_its_rename() {
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("cairn-kq-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut watch = WriteWatch::new().unwrap();
+        type Done = fn(&std::path::Path);
+        let done: [(&str, Done); 7] = [
+            ("written", |p| {
+                let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+                f.write_all_at(b"Y", 0).unwrap();
+            }),
+            ("grown", |p| {
+                let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+                f.set_len(10_000).unwrap();
+            }),
+            ("mode", |p| {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }),
+            ("times", |p| {
+                let f = std::fs::File::open(p).unwrap();
+                let t = f.metadata().unwrap().modified().unwrap();
+                f.set_modified(t).unwrap();
+            }),
+            ("xattr", |p| {
+                let f = std::fs::File::open(p).unwrap();
+                fs::fsetxattr(&f, "user.cairn", b"1", fs::XattrFlags::empty()).unwrap();
+            }),
+            ("mapped to write", |p| map(p, true)),
+            ("mapped to read", |p| map(p, false)),
+        ];
+        fn map(p: &std::path::Path, write: bool) {
+            use std::os::fd::AsRawFd;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(write)
+                .open(p)
+                .unwrap();
+            let prot = libc::PROT_READ | if write { libc::PROT_WRITE } else { 0 };
+            // SAFETY: a fresh mapping of an open file, let go of at once.
+            unsafe {
+                let at = libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    prot,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                );
+                assert_ne!(at, libc::MAP_FAILED);
+                libc::munmap(at, 4096);
+            }
+        }
+        for (i, (what, act)) in done.iter().enumerate() {
+            let (temp, name) = (dir.join(format!("t{i}")), dir.join(format!("f{i}")));
+            std::fs::write(&temp, vec![b'x'; 5000]).unwrap();
+            let fd = std::fs::File::open(&temp).unwrap();
+            let Some(wd) = watch.watch(fd.as_fd()) else {
+                crate::skip("no kqueue watch on this filesystem");
+                return;
+            };
+            std::fs::rename(&temp, &name).unwrap();
+            assert!(watch.untouched(wd), "{what}: its rename let through");
+            act(&name);
+            assert!(!watch.untouched(wd), "{what}: seen");
+            watch.forget(wd);
+        }
+        // A number let go of and taken again, the file it now names untouched.
+        let path = dir.join("again");
+        std::fs::write(&path, b"z").unwrap();
+        let fd = std::fs::File::open(&path).unwrap();
+        let wd = watch.watch(fd.as_fd()).unwrap();
+        assert!(watch.untouched(wd));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
