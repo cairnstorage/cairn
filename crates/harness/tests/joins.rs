@@ -349,9 +349,9 @@ fn steps(log: &std::path::Path) -> Vec<String> {
 /// of them again. Each read again was a second pass over the whole tree, an hour on an HDD for a
 /// tree of 178 GiB. With half the mtimes cut to whole seconds, as a tool that copied them leaves them, it
 /// sets those too. Where a watch on each file, from before it is checked against the scan until a later
-/// write would show, vouches that nothing wrote to it (Linux), nothing is read again either way; where
-/// none can (macOS), what the sync changed is; and Windows, whose modes the server's are already, reads
-/// again only the files whose mtime it set.
+/// write would show (Linux), or until the sync's own change, which leaves its change time where no later
+/// one can (Windows), vouches that nothing wrote to it, nothing is read again either way; where none can
+/// (macOS), what the sync changed is.
 #[test]
 fn a_join_reads_again_only_what_its_apply_changed() {
     const FILES: usize = 2_000;
@@ -397,14 +397,8 @@ fn a_join_reads_again_only_what_its_apply_changed() {
             .iter()
             .filter(|s| *s == "scan.file.reading")
             .count();
-        let most = if cfg!(target_os = "linux") {
+        let most = if cfg!(any(target_os = "linux", windows)) {
             0
-        } else if cfg!(windows) {
-            if cut {
-                FILES / 2
-            } else {
-                0
-            }
         } else {
             FILES
         };

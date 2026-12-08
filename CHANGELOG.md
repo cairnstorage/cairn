@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+**Fixed:**
+
+- On Windows a file a sync brings down is no longer read again by the next scan. Its record could not vouch for
+  it, as nothing watched it between its last write and the moment a later write would move its timestamps, so
+  every file downloaded was read twice: on a hard disk, a second pass over the whole tree after a first download.
+  A Read oplock now watches it from its flush until the sync's own last change of it, and the sync then sets its
+  change time where no later change can leave it, so the record vouches for it at once and any later write
+  shows; a file whose metadata alone a sync sets, as a join does, is not read again either. The oplock makes no
+  program wait, and is held only through the sync's own steps on the file, so no folder rename is refused for it.
+
 ## 0.1.38 2026-12-09
 
 **Fixed:**

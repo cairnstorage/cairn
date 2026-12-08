@@ -834,8 +834,8 @@ fn inner_room() {
 
 // --- The download: not read back ---
 
-/// Linux only: elsewhere no watch is had, and every placed file is read again, as before.
-#[cfg(target_os = "linux")]
+/// Linux and Windows: on macOS no watch is had, and every placed file is read again, as before.
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_download_is_not_read_again() {
     let sb = Sandbox::on_disk("not-read-again");
@@ -1015,8 +1015,9 @@ fn metadata_kinds() -> Vec<bool> {
     }
 }
 
-/// Linux only: elsewhere no watch is had, and a file whose metadata a sync set is read again, as before.
-#[cfg(target_os = "linux")]
+/// Linux and Windows: on macOS no watch is had, and a file whose metadata a sync set is read again, as
+/// before.
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn metadata_set_in_place_is_not_read_again() {
     for mode in metadata_kinds() {

@@ -77,9 +77,29 @@ impl Drop for Sandbox {
             // Trees under test may hold folders this user cannot list or write to.
             #[cfg(unix)]
             open_up_folders(dir);
-            // And on Windows read-only files, and what `chmod` made unreadable.
             #[cfg(windows)]
-            if std::fs::remove_dir_all(dir).is_err() {
+            remove_on_windows(dir);
+            if let Err(e) = std::fs::remove_dir_all(dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("could not remove {}: {e}", dir.display());
+                }
+            }
+            // And the harness's list of the roots made in it.
+            let _ = std::fs::remove_dir_all(cairn_harness::user_dir_of(&self.dir));
+        }
+    }
+}
+
+/// Remove a sandbox on Windows, where a tree under test may hold read-only files and what `chmod` made
+/// unreadable, and a file another program still has open without sharing its deletion, as a scanner
+/// that opens what was just written, refuses to go for a moment.
+#[cfg(windows)]
+fn remove_on_windows(dir: &Path) {
+    for attempt in 0..20 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt == 0 => {
                 let _ = Command::new("icacls")
                     .arg(dir)
                     .args(["/reset", "/T", "/C", "/Q"])
@@ -90,9 +110,7 @@ impl Drop for Sandbox {
                     .args(["/S", "/D"])
                     .output();
             }
-            let _ = std::fs::remove_dir_all(dir);
-            // And the harness's list of the roots made in it.
-            let _ = std::fs::remove_dir_all(cairn_harness::user_dir_of(&self.dir));
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
     }
 }

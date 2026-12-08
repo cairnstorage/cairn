@@ -10,13 +10,15 @@ use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 
+/// Its fields go in the order written, so the sandbox comes last: removed while the server still ran, on
+/// Windows it kept the server's folders, every passing world of a matrix run left in the temp directory.
 struct World {
-    sb: Sandbox,
     server: Server,
     a: Device,
     b: Device,
     /// Versions no one knowingly replaced: all must exist once the dust settles.
     live: BTreeSet<u64>,
+    sb: Sandbox,
 }
 
 /// Device `a` holds unsynced edits of every kind, and the server holds changes it has not seen, so

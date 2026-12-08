@@ -619,6 +619,13 @@ impl WriteWatch {
         inotify::add_watch(&self.fd, path.as_str(), mask).ok()
     }
 
+    /// Once this run's own last change of the file of `wd` is made, where a watch can end there and
+    /// say at once what the file's record may vouch for (Windows). Not here: inotify watches until a
+    /// later write would move the timestamps, and the watch goes on.
+    pub fn finish(&mut self, _: BorrowedFd<'_>, _: i32) -> Option<Option<Stat>> {
+        None
+    }
+
     /// Whether nothing was written to the file of `wd`, its metadata changed, it was opened, or a
     /// writer of it closed, since it was watched for that.
     pub fn untouched(&mut self, wd: i32) -> bool {
@@ -683,6 +690,10 @@ impl WriteWatch {
 
     pub fn and_metadata(&mut self, _: BorrowedFd<'_>, _: i32) -> bool {
         false
+    }
+
+    pub fn finish(&mut self, _: BorrowedFd<'_>, _: i32) -> Option<Option<Stat>> {
+        None
     }
 
     pub fn untouched(&mut self, _: i32) -> bool {

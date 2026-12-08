@@ -171,7 +171,13 @@ changed. A file whose metadata alone a sync sets, as a join does to every file w
 too, from before its check against the scan: a write, an open, which any new writer makes, a writer's close,
 and once the sync's own change is made any change of metadata, mean a read, and so does a read lease refused
 when asked for a moment, which shows a writer that had it open all along, mapped perhaps, whose writes no watch
-sees. Anywhere, one the apply left as the scan found it keeps its record's word, and one that moved besides
+sees. On NTFS and ReFS the watch is a Read oplock, from the same moment to the sync's own last change of the
+file, its rename into place or its metadata set: a write, a new size, an overwriting open or a writable mapping
+made breaks it, and none is granted while a writable mapping is there. The watch then sets the file's change time
+100 ns before the one it has, which no later change can give it, as a change takes the clock's time: unbroken,
+the record vouches at once, and any later write shows in the change time. Nothing is held past the sync's own
+steps on the file, as there a handle under a folder refuses the folder's rename and a rename over the file.
+Anywhere, one the apply left as the scan found it keeps its record's word, and one that moved besides
 what the sync set is no step done: an edit in that moment is the next round's, its mtime not taken for the pair
 of the server's. The mtime is set last, and set again after any record written, as writing a resource fork,
 the file's other stream on macOS, moves it. A watch holds nobody back: a program that saves a file the moment it arrives waits for

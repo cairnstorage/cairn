@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    NtCreateFile, NtQueryInformationFile, NtSetInformationFile, FILE_LINK_INFORMATION,
-    FILE_RENAME_INFORMATION, FILE_STAT_INFORMATION,
+    NtCreateFile, NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetInformationFile,
+    FILE_LINK_INFORMATION, FILE_RENAME_INFORMATION, FILE_STAT_INFORMATION,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
@@ -40,7 +40,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     WriteFile, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
     FILE_END_OF_FILE_INFO, FILE_FULL_DIR_INFO,
 };
-use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK, OVERLAPPED};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, DeviceIoControl, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED,
+};
 
 /// The handle types, under the names the rest of the engine uses for descriptors.
 pub trait AsFd {
@@ -1001,31 +1003,261 @@ pub fn data_runs(fd: BorrowedFd<'_>, size: u64) -> io::Result<Vec<(u64, u64)>> {
     Ok(runs)
 }
 
-/// No watch on what is done to a file is had here yet: every placed file is read again by the next scan.
-pub struct WriteWatch;
+/// Writes to files this process has just written, or whose metadata it sets, seen through a Read oplock
+/// on each, from the file's last write here, or from before its check against the scan, until this run's
+/// own last change of it: its rename into place, or its metadata set. A write through any other handle, a
+/// truncation, a writable mapping made, breaks the oplock, and none is granted while a writable mapping
+/// is there; a Read oplock's break waits for nobody, as no cached state is to be given back. At that
+/// last change the watch sets the file's change time to one just before the one it has, which no later
+/// change can give it, as a change takes the clock's time: with nothing seen, the record taken then
+/// vouches for the file at once, and a later write moves that time, as it does any file's here (one
+/// through a mapping moves no time on NTFS, for this file as for any other). So nothing is held
+/// beyond this run's own steps on the file, which matters here, as a handle held anywhere under a folder
+/// refuses the folder's rename and a rename over the file. Measured on Windows 10: a write that breaks
+/// it took 2 to 3 us more, and a watch costs about 45 us. Microsoft's "Breaking Oplocks" and the pages it
+/// links, per operation: learn.microsoft.com/en-us/windows-hardware/drivers/ifs/breaking-oplocks
+/// (sources/learn.microsoft.com/ifs-*.md). NTFS and ReFS on a local disk: elsewhere every placed file is
+/// read again by the next scan.
+pub struct WriteWatch {
+    oplocks: std::collections::HashMap<i32, Oplock>,
+    next: i32,
+    /// By volume serial number, whether a watch can be had there.
+    volumes: std::collections::HashMap<u32, bool>,
+}
 
 impl WriteWatch {
     pub fn new() -> Option<Self> {
-        None
+        Some(Self {
+            oplocks: Default::default(),
+            next: 0,
+            volumes: Default::default(),
+        })
     }
 
-    pub fn watch(&mut self, _: BorrowedFd<'_>) -> Option<i32> {
-        None
+    /// Watch the file behind `fd`, which this process opened refusing links. `None` on a volume where
+    /// it cannot be had, or where the oplock is refused: a writable mapping of the file, a byte-range
+    /// lock.
+    pub fn watch(&mut self, fd: BorrowedFd<'_>) -> Option<i32> {
+        let serial = by_handle(fd).ok()?.dwVolumeSerialNumber;
+        if !*self
+            .volumes
+            .entry(serial)
+            .or_insert_with(|| takes_oplocks(fd))
+        {
+            return None;
+        }
+        let oplock = Oplock::ask(fd)?;
+        loop {
+            self.next = self.next.wrapping_add(1);
+            if !self.oplocks.contains_key(&self.next) {
+                break;
+            }
+        }
+        self.oplocks.insert(self.next, oplock);
+        Some(self.next)
     }
 
-    pub fn watch_writes(&mut self, _: BorrowedFd<'_>) -> Option<i32> {
-        None
+    /// As `watch`: this run's own change of the file's metadata breaks no Read oplock.
+    pub fn watch_writes(&mut self, fd: BorrowedFd<'_>) -> Option<i32> {
+        self.watch(fd)
     }
 
+    /// Never asked: `finish` ends each watch first.
     pub fn and_metadata(&mut self, _: BorrowedFd<'_>, _: i32) -> bool {
         false
     }
 
-    pub fn untouched(&mut self, _: i32) -> bool {
-        false
+    /// Once this run's own last change of the file of `wd`, behind `fd`, is made: its change time set
+    /// where no later change can leave it, and the file as it is then if nothing was done to it since it
+    /// was watched, so that its record may vouch for that at once; `Some(None)` if something was. The
+    /// watch ends.
+    pub fn finish(&mut self, fd: BorrowedFd<'_>, wd: i32) -> Option<Option<Stat>> {
+        let Some(oplock) = self.oplocks.remove(&wd) else {
+            return Some(None);
+        };
+        if oplock.broken() || stamp_change_time(oplock.handle.as_handle()).is_err() {
+            return Some(None);
+        }
+        let st = fstat(fd).ok();
+        // Looked at once the time is set and read: a write before that broke the oplock first, and one
+        // after moves the change time past what was read.
+        Some(st.filter(|_| !oplock.broken()))
     }
 
-    pub fn forget(&mut self, _: i32) {}
+    pub fn untouched(&mut self, wd: i32) -> bool {
+        self.oplocks.get(&wd).is_some_and(|o| !o.broken())
+    }
+
+    pub fn forget(&mut self, wd: i32) {
+        self.oplocks.remove(&wd);
+    }
+}
+
+// The Read oplock: values fixed by the Windows ABI.
+const FSCTL_REQUEST_OPLOCK: u32 = 0x9_0240;
+const OPLOCK_LEVEL_CACHE_READ: u32 = 1;
+const REQUEST_OPLOCK_INPUT_FLAG_REQUEST: u32 = 1;
+const REQUEST_OPLOCK_VERSION: u16 = 1;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const ERROR_IO_PENDING: i32 = 997;
+const STATUS_PENDING: usize = 0x103;
+const FILE_FS_DEVICE_INFORMATION_CLASS: i32 = 4;
+const FILE_REMOTE_DEVICE: u32 = 0x10;
+
+#[repr(C)]
+struct RequestOplockInput {
+    version: u16,
+    length: u16,
+    level: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RequestOplockOutput {
+    version: u16,
+    length: u16,
+    original_level: u32,
+    new_level: u32,
+    flags: u32,
+    access: u32,
+    share: u16,
+}
+
+/// A Read oplock asked on a handle of its own, which does no other I/O.
+struct Oplock {
+    handle: OwnedFd,
+    /// Written by the system when the request ends, which a granted one does when it breaks: boxed, so it
+    /// stays where it is until then.
+    request: Box<(OVERLAPPED, RequestOplockOutput)>,
+}
+
+impl Oplock {
+    fn ask(fd: BorrowedFd<'_>) -> Option<Oplock> {
+        // Attributes alone: no open of the file is refused for this one, and none breaks the oplock.
+        let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+        // SAFETY: the handle is open for the call; the one it returns is owned below.
+        let h = unsafe { ReOpenFile(raw(fd), access, SHARE_ALL, FILE_FLAG_OVERLAPPED) };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return None;
+        }
+        // SAFETY: a handle just opened, owned by nothing else.
+        let handle = unsafe { OwnedFd::from_raw_handle(h as _) };
+        let input = RequestOplockInput {
+            version: REQUEST_OPLOCK_VERSION,
+            length: size_of::<RequestOplockInput>() as u16,
+            level: OPLOCK_LEVEL_CACHE_READ,
+            flags: REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
+        };
+        // SAFETY: an OVERLAPPED is plain data, all zeros before a request.
+        let mut request: Box<(OVERLAPPED, RequestOplockOutput)> =
+            Box::new((unsafe { zeroed() }, RequestOplockOutput::default()));
+        request.1.version = REQUEST_OPLOCK_VERSION;
+        request.1.length = size_of::<RequestOplockOutput>() as u16;
+        let (overlapped, output) = &mut *request;
+        // SAFETY: the buffers are the structs this control code reads and writes, and the boxed output
+        // and OVERLAPPED outlive the request, which `drop` sees ended.
+        let ok = unsafe {
+            DeviceIoControl(
+                raw(handle.as_handle()),
+                FSCTL_REQUEST_OPLOCK,
+                (&input as *const RequestOplockInput).cast(),
+                size_of::<RequestOplockInput>() as u32,
+                (output as *mut RequestOplockOutput).cast(),
+                size_of::<RequestOplockOutput>() as u32,
+                std::ptr::null_mut(),
+                overlapped,
+            )
+        };
+        // Granted, it is pending until it breaks.
+        if ok == 0 && last_error().raw_os_error() == Some(ERROR_IO_PENDING) {
+            Some(Oplock { handle, request })
+        } else {
+            None
+        }
+    }
+
+    /// Whether the request has ended: the oplock broke. The system writes its status there, in this
+    /// thread, which asked for it, as the request ends, and before this thread runs on from any call
+    /// it was in when the oplock broke.
+    fn broken(&self) -> bool {
+        // SAFETY: a field of the boxed OVERLAPPED, read as the system may have just written it.
+        unsafe { std::ptr::read_volatile(&self.request.0.Internal) != STATUS_PENDING }
+    }
+}
+
+impl Drop for Oplock {
+    fn drop(&mut self) {
+        let h = raw(self.handle.as_handle());
+        // SAFETY: the request is this handle's only one; it has ended once this returns, so its buffers
+        // may go.
+        unsafe {
+            if !self.broken() {
+                CancelIoEx(h, &self.request.0);
+            }
+            let mut n = 0;
+            GetOverlappedResult(h, &self.request.0, &mut n, 1);
+        }
+    }
+}
+
+/// Set the change time of the file behind `h` to one just before the one it has: every later change
+/// takes the clock's time, which only goes forward, so none can leave it there. Through the oplock's own
+/// handle, which breaks nothing, and checked to have taken.
+fn stamp_change_time(h: BorrowedFd<'_>) -> io::Result<()> {
+    let was = basic_info(h)?.ChangeTime;
+    let info = FILE_BASIC_INFO {
+        ChangeTime: was - 1,
+        ..Default::default()
+    };
+    set_basic_info(h, &info)?;
+    if basic_info(h)?.ChangeTime != was - 1 {
+        return Err(error(ERROR_NOT_SUPPORTED));
+    }
+    Ok(())
+}
+
+/// Whether the volume of `fd` keeps a change time it can be told and grants Read oplocks for every
+/// writer: NTFS or ReFS, on a disk of this machine rather than a share another one writes to.
+fn takes_oplocks(fd: BorrowedFd<'_>) -> bool {
+    let mut name = [0u16; 64];
+    // SAFETY: the buffer holds as many characters as said; the other outputs are not asked.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            raw(fd),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    if !matches!(
+        String::from_utf16_lossy(&name[..len]).as_str(),
+        "NTFS" | "ReFS"
+    ) {
+        return false;
+    }
+    // FILE_FS_DEVICE_INFORMATION: the device type, then its characteristics.
+    let mut device = [0u32; 2];
+    // SAFETY: the buffer is the struct this class fills.
+    let status = unsafe {
+        let mut iosb: IO_STATUS_BLOCK = zeroed();
+        NtQueryVolumeInformationFile(
+            raw(fd),
+            &mut iosb,
+            device.as_mut_ptr().cast(),
+            size_of::<[u32; 2]>() as u32,
+            FILE_FS_DEVICE_INFORMATION_CLASS,
+        )
+    };
+    status >= 0 && device[1] & FILE_REMOTE_DEVICE == 0
 }
 
 /// Not asked here yet: what comes down is still brought in slices, so the cache stays small.
@@ -1761,6 +1993,118 @@ mod tests {
         assert!(try_lock(&b).unwrap());
         drop(b);
         assert_eq!(d.fstype_precision_ns(), 100);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// A file written and flushed here, under a name of its own, as the applier leaves a temporary.
+    fn written(d: &Dir, name: &[u8]) {
+        let fd = d.create_new(name, 0o600).unwrap();
+        write_all_at(fd.as_fd(), &[7u8; 4096], 0).unwrap();
+        sync_fd(fd.as_fd()).unwrap();
+    }
+
+    /// Another program's edit that puts the size and the mtime back, which only a watch, or a change
+    /// time no change leaves as it was, tells from the file as it was.
+    fn edit_keeping_size_and_time(path: &Path) {
+        use std::os::windows::fs::FileExt;
+        let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.seek_write(b"Z", 0).unwrap();
+        f.set_modified(mtime).unwrap();
+    }
+
+    /// From its flush to this run's own last change of it, a watch sees another handle's write, even
+    /// one that puts the size and mtime back, a writable mapping made, and none is had while one is
+    /// there; this run's own rename into place it lets through. Finished, the file's change time is one
+    /// that any later write moves, however soon after: tried on 20 files, a write at once after each.
+    #[test]
+    fn a_watch_sees_writes_until_finished_and_any_write_after_moves_the_change_time() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE,
+        };
+        let (path, d) = temp_root();
+        let mut watch = WriteWatch::new().unwrap();
+        for i in 0..20 {
+            let (temp, name) = (format!("t{i}"), format!("f{i}"));
+            written(&d, temp.as_bytes());
+            let fd = d.open_read(temp.as_bytes()).unwrap();
+            let wd = watch.watch(fd.as_fd()).expect("a watch on NTFS");
+            d.rename_new(temp.as_bytes(), &d, name.as_bytes()).unwrap();
+            let placed = d.stat(name.as_bytes()).unwrap();
+            let vouched = watch.finish(fd.as_fd(), wd).unwrap().expect("untouched");
+            let finished = d.stat(name.as_bytes()).unwrap();
+            assert_eq!(vouched.ctime, finished.ctime, "{name}: as it was left");
+            assert!(
+                crate::scan::ns(finished.ctime) < crate::scan::ns(placed.ctime),
+                "{name}: the change time put back"
+            );
+            assert_eq!(
+                (finished.mtime, finished.size, finished.ino),
+                (placed.mtime, placed.size, placed.ino)
+            );
+            edit_keeping_size_and_time(&path.join(&name));
+            let edited = d.stat(name.as_bytes()).unwrap();
+            assert_eq!((edited.mtime, edited.size), (finished.mtime, finished.size));
+            assert_ne!(edited.ctime, finished.ctime, "{name}: the edit after shows");
+        }
+
+        // Written by another handle between the flush and the rename's end: seen.
+        written(&d, b"t");
+        let fd = d.open_read(b"t").unwrap();
+        let wd = watch.watch(fd.as_fd()).unwrap();
+        d.rename_new(b"t", &d, b"edited").unwrap();
+        edit_keeping_size_and_time(&path.join("edited"));
+        assert!(
+            watch.finish(fd.as_fd(), wd).unwrap().is_none(),
+            "a write before the end"
+        );
+
+        // A writable mapping made: seen; while it is there, nothing to watch.
+        written(&d, b"m");
+        let fd = d.open_read(b"m").unwrap();
+        let wd = watch.watch(fd.as_fd()).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join("m"))
+            .unwrap();
+        // SAFETY: a mapping of the whole of an open file, its handles closed below.
+        let (map, view) = unsafe {
+            let map = CreateFileMappingW(
+                file.as_raw_handle() as HANDLE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert!(!map.is_null());
+            (map, MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0))
+        };
+        assert!(!view.Value.is_null());
+        assert!(
+            watch.finish(fd.as_fd(), wd).unwrap().is_none(),
+            "a writable mapping made"
+        );
+        drop(file);
+        assert!(
+            watch.watch(fd.as_fd()).is_none(),
+            "watched while a writable view is there"
+        );
+        drop(fd);
+        // SAFETY: the view and the mapping made above, each let go of once.
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(map);
+        }
+
+        // Forgotten before the end, or never finished: its handle goes with it, and the file with it.
+        written(&d, b"g");
+        let wd = watch.watch(d.open_read(b"g").unwrap().as_fd()).unwrap();
+        watch.forget(wd);
+        written(&d, b"h");
+        let _ = watch.watch(d.open_read(b"h").unwrap().as_fd()).unwrap();
+        drop(watch);
         std::fs::remove_dir_all(&path).unwrap();
     }
 }

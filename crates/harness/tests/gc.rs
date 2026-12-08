@@ -306,8 +306,8 @@ fn pruned(server: &Server, t: &str, revisions: &[&str]) -> BTreeSet<String> {
 
 /// A folder with history: `doc.txt` changed once, `gone.txt` made and deleted, `photo.jpg` sent by a
 /// phone, and a symbolic link. Each file's bytes its own.
+/// Its fields go in the order written, so the sandbox comes last, after the server that holds files in it.
 struct Story {
-    sb: Sandbox,
     server: Server,
     t: String,
     a: Device,
@@ -317,6 +317,7 @@ struct Story {
     v1: Vec<u8>,
     v2: Vec<u8>,
     gone: String,
+    sb: Sandbox,
 }
 
 fn story(label: &str) -> Story {

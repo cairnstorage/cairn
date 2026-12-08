@@ -1076,12 +1076,36 @@ impl<'a> Applier<'a> {
         }
     }
 
-    /// After the rename that placed `id`: watched until it settles.
+    /// After the rename that placed `id`: watched until it settles, or, where the watch ends with this
+    /// run's own last change of the file (Windows), vouched for at once if nothing was done to it.
     fn keep_watching(&mut self, id: ObjectId, watch: Option<TempWatch>) {
         if let Some((fd, wd, wrote)) = watch {
-            self.watched.push_back(Watched { id, fd, wd, wrote });
+            match self.writes.as_mut().and_then(|w| w.finish(fd.as_fd(), wd)) {
+                Some(st) => self.vouch_at_once(id, st, Some(&wrote)),
+                None => self.watched.push_back(Watched { id, fd, wd, wrote }),
+            }
         }
         self.settle_watches(false);
+    }
+
+    /// A file whose watch ended with this run's own last change of it, its change time put where no
+    /// later change can leave it: if the watch saw nothing done to it, its record vouches for it as it
+    /// was then, `st`, which, for a file placed, is as it was written but for the change time.
+    fn vouch_at_once(
+        &mut self,
+        id: ObjectId,
+        st: Option<fsops::Stat>,
+        wrote: Option<&Fingerprint>,
+    ) {
+        let Some(st) = st else {
+            return;
+        };
+        let now = fingerprint(&st);
+        if wrote.is_none_or(|w| {
+            (now.dev, now.ino, now.size, now.mtime) == (w.dev, w.ino, w.size, w.mtime)
+        }) {
+            self.vouched.insert(id, now);
+        }
     }
 
     /// Before this run sets the metadata of a file whose content stays: a watch on what could write to
@@ -1119,8 +1143,18 @@ impl<'a> Applier<'a> {
     }
 
     /// Once this run has set the metadata of what `arm_meta_watch` armed: from here on a change of it is
-    /// someone else's too. What it is then, and the watch, which needs no descriptor any more.
-    fn watch_meta_after(&mut self, fd: OwnedFd, wd: i32) -> Option<(i32, Fingerprint)> {
+    /// someone else's too. What it is then, and the watch, which needs no descriptor any more; or, where
+    /// the watch ends here (Windows), nothing more to watch, the file vouched for at once if it can be.
+    fn watch_meta_after(
+        &mut self,
+        id: ObjectId,
+        fd: OwnedFd,
+        wd: i32,
+    ) -> Option<(i32, Fingerprint)> {
+        if let Some(st) = self.writes.as_mut()?.finish(fd.as_fd(), wd) {
+            self.vouch_at_once(id, st, None);
+            return None;
+        }
         let writes = self.writes.as_mut()?;
         match fsops::fstat(fd.as_fd()) {
             Ok(st) if writes.and_metadata(fd.as_fd(), wd) => Some((wd, fingerprint(&st))),
@@ -2055,7 +2089,7 @@ impl<'a> Applier<'a> {
                         )
                     })();
                     let watched = match armed {
-                        Some((fd, wd)) if set.is_ok() => self.watch_meta_after(fd, wd),
+                        Some((fd, wd)) if set.is_ok() => self.watch_meta_after(*id, fd, wd),
                         Some((_, wd)) => {
                             self.forget_watch(wd);
                             None
