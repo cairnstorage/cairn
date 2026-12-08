@@ -1446,9 +1446,11 @@ fn a_full_disk_as_a_collection_begins_removes_nothing_and_says_so() {
         ],
     );
     assert!(!full.ok(), "{}", full.text());
+    // The system's own words: Windows says "There is not enough space on the disk".
     assert!(
         full.stdout.contains("nothing was removed")
-            && full.stdout.contains("No space left on device"),
+            && (full.stdout.contains("No space left on device")
+                || full.stdout.contains("not enough space on the disk")),
         "{}",
         full.text()
     );
