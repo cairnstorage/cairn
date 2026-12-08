@@ -2329,6 +2329,8 @@ mod tests {
         drop(state);
         let state = State::open(&path).unwrap();
         same_everything(&everything(&state), &kept);
+        // Closed first: on Windows an open database keeps its folder.
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2347,6 +2349,7 @@ mod tests {
             Compaction::NotDue(_)
         ));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 
