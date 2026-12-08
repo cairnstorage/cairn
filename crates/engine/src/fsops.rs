@@ -395,6 +395,13 @@ pub fn open_for_writing(_: BorrowedFd<'_>) -> Option<bool> {
     None
 }
 
+/// The file a writer's `fd` holds, opened again to be watched before the writer closes, where that is
+/// cheaper than opening it again by its name after (Windows). Not here: the watch takes the file opened
+/// by its name once the writer has closed, so that the writer's own close is not seen.
+pub fn reopen_to_watch(_: BorrowedFd<'_>) -> Option<OwnedFd> {
+    None
+}
+
 /// Whether a process this one can see has this file open for writing, by every process's open files:
 /// where the kernel has no cheaper answer, macOS and a Linux filesystem without leases, for a file just
 /// emptied, which is what a program saving it leaves while it writes. Costly, a look at each open file

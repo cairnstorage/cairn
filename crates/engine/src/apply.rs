@@ -1061,11 +1061,24 @@ impl<'a> Applier<'a> {
         }
     }
 
-    /// A watch on a temporary this run has just written and flushed: `None` where nothing can watch it,
-    /// or the file changed in between.
-    fn watch(&mut self, dir: &Dir, name: &[u8], wrote: Fingerprint) -> Option<TempWatch> {
+    /// A watch on a temporary this run has just written and flushed through `writer`, which closes here:
+    /// `None` where nothing can watch it, or the file changed in between.
+    fn watch(
+        &mut self,
+        dir: &Dir,
+        name: &[u8],
+        writer: OwnedFd,
+        wrote: Fingerprint,
+    ) -> Option<TempWatch> {
         let writes = self.writes.as_mut()?;
-        let fd = dir.open_read(name).ok()?;
+        // Opened again from the writer's handle where that is cheaper (Windows), or by its name once the
+        // writer has closed.
+        let reopened = fsops::reopen_to_watch(writer.as_fd());
+        drop(writer);
+        let fd = match reopened {
+            Some(fd) => fd,
+            None => dir.open_read(name).ok()?,
+        };
         let wd = writes.watch(fd.as_fd())?;
         match fsops::fstat(fd.as_fd()) {
             Ok(now) if fingerprint(&now) == wrote => Some((fd, wd, wrote)),
@@ -1358,11 +1371,10 @@ impl<'a> Applier<'a> {
         // From here until a later write would show, whatever is done to it is seen. Anything done to it
         // since its last write here, while it waited for its flush, means it is read again.
         let now = fingerprint(&fsops::fstat(fd.as_fd())?);
-        drop(fd);
         let watch = match &temp.wrote {
             Some(wrote) if *wrote == now => {
                 let (dir, name) = (temp.dir.clone(), temp.name.clone());
-                self.watch(&dir, &name, now)
+                self.watch(&dir, &name, fd, now)
             }
             _ => None,
         };

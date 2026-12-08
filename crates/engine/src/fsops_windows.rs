@@ -1014,7 +1014,8 @@ pub fn data_runs(fd: BorrowedFd<'_>, size: u64) -> io::Result<Vec<(u64, u64)>> {
 /// through a mapping moves no time on NTFS, for this file as for any other). So nothing is held
 /// beyond this run's own steps on the file, which matters here, as a handle held anywhere under a folder
 /// refuses the folder's rename and a rename over the file. Measured on Windows 10: a write that breaks
-/// it took 2 to 3 us more, and a watch costs about 45 us. Microsoft's "Breaking Oplocks" and the pages it
+/// it took 2 to 3 us more, and a watch, its change time set, costs 0.07 to 0.1 ms a file, a hundredth
+/// of a hard disk's flush. Microsoft's "Breaking Oplocks" and the pages it
 /// links, per operation: learn.microsoft.com/en-us/windows-hardware/drivers/ifs/breaking-oplocks
 /// (sources/learn.microsoft.com/ifs-*.md). NTFS and ReFS on a local disk: elsewhere every placed file is
 /// read again by the next scan.
@@ -1278,6 +1279,20 @@ pub fn open_for_writing(fd: BorrowedFd<'_>) -> Option<bool> {
         CloseHandle(probe);
     }
     Some(false)
+}
+
+/// The file a writer's `fd` holds, opened again to be watched before the writer closes: for its
+/// attributes alone, which an antivirus does not scan as it opens. One opened again by its name to read,
+/// as a just-written file, is scanned before the open returns: on a hard disk with Defender, a download of
+/// 4,000 small files took 35 s so rather than 25.
+pub fn reopen_to_watch(fd: BorrowedFd<'_>) -> Option<OwnedFd> {
+    // SAFETY: the handle is open for the call; the one it returns is owned below.
+    let h = unsafe { ReOpenFile(raw(fd), FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, 0) };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return None;
+    }
+    // SAFETY: a handle just opened, owned by nothing else.
+    Some(unsafe { OwnedFd::from_raw_handle(h as _) })
 }
 
 /// Windows answers `open_for_writing` itself, for every file: nothing more to ask.
@@ -1996,11 +2011,13 @@ mod tests {
         std::fs::remove_dir_all(&path).unwrap();
     }
 
-    /// A file written and flushed here, under a name of its own, as the applier leaves a temporary.
-    fn written(d: &Dir, name: &[u8]) {
+    /// A file written and flushed here, under a name of its own, as the applier leaves a temporary, and
+    /// the writer's handle.
+    fn written(d: &Dir, name: &[u8]) -> OwnedFd {
         let fd = d.create_new(name, 0o600).unwrap();
         write_all_at(fd.as_fd(), &[7u8; 4096], 0).unwrap();
         sync_fd(fd.as_fd()).unwrap();
+        fd
     }
 
     /// Another program's edit that puts the size and the mtime back, which only a watch, or a change
@@ -2026,8 +2043,10 @@ mod tests {
         let mut watch = WriteWatch::new().unwrap();
         for i in 0..20 {
             let (temp, name) = (format!("t{i}"), format!("f{i}"));
-            written(&d, temp.as_bytes());
-            let fd = d.open_read(temp.as_bytes()).unwrap();
+            // As the applier has it: opened again from the writer's handle, which then closes.
+            let writer = written(&d, temp.as_bytes());
+            let fd = reopen_to_watch(writer.as_fd()).expect("opened again");
+            drop(writer);
             let wd = watch.watch(fd.as_fd()).expect("a watch on NTFS");
             d.rename_new(temp.as_bytes(), &d, name.as_bytes()).unwrap();
             let placed = d.stat(name.as_bytes()).unwrap();
