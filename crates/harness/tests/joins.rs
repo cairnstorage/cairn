@@ -351,7 +351,8 @@ fn steps(log: &std::path::Path) -> Vec<String> {
 /// sets those too. Where a watch on each file, from before it is checked against the scan until a later
 /// write would show (Linux), or until the sync's own change, which leaves its change time where no later
 /// one can (Windows), vouches that nothing wrote to it, nothing is read again either way; where none can
-/// (macOS), what the sync changed is.
+/// (macOS, where nothing tells of a program that had the file mapped to write: fsops.rs `WriteWatch`), what
+/// the sync changed is.
 #[test]
 fn a_join_reads_again_only_what_its_apply_changed() {
     const FILES: usize = 2_000;

@@ -167,11 +167,15 @@ slice at a time, each gone once the files that take it are written, so a first d
 free and not twice that, and one that would not fit is refused before anything moves. On a local Linux
 filesystem a placed file is watched (inotify) from its last write until a later write would move its
 timestamps, so its record vouches for it with no read back unless the watch saw it written to or its metadata
-changed. A file whose metadata alone a sync sets, as a join does to every file whose mode differs, is watched
+changed; on APFS and HFS+ the same, by kqueue on a descriptor of each the watch holds, where a mapping made
+counts too, as a write through one moves no time there and letting go of it only the change time. A file whose
+metadata alone a sync sets, as a join does to every file whose mode differs, is watched
 too, from before its check against the scan: a write, an open, which any new writer makes, a writer's close,
 and once the sync's own change is made any change of metadata, mean a read, and so does a read lease refused
 when asked for a moment, which shows a writer that had it open all along, mapped perhaps, whose writes no watch
-sees. On NTFS and ReFS the watch is a Read oplock, from the same moment to the sync's own last change of the
+sees. Not on macOS, which tells no process of an open and refuses it a lease: a program letting go of a
+mapping it had all along, between the check and the sync's own change, moves the change time alone, which that
+change then overwrites, so such a file is read again. On NTFS and ReFS the watch is a Read oplock, from the same moment to the sync's own last change of the
 file, its rename into place or its metadata set: a write, a new size, an overwriting open or a writable mapping
 made breaks it, and none is granted while a writable mapping is there. The watch then sets the file's change time
 100 ns before the one it has, which no later change can give it, as a change takes the clock's time: unbroken,

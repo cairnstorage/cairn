@@ -6,7 +6,7 @@
 //! outside the tree.
 
 use cairn_protocol::{Name, Timestamp};
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 use rustix::fd::AsRawFd;
 pub use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 pub use rustix::fs::FileType;
@@ -677,11 +677,195 @@ impl WriteWatch {
     }
 }
 
+/// Writes to files this process has just written, seen through kqueue: a vnode filter on a descriptor of
+/// each, which the watch holds open until it forgets the file, as the filter lasts as long as its
+/// descriptor. What a probe of each found on APFS (macOS 27): a write from any descriptor or process is a
+/// `NOTE_WRITE`, a file grown a `NOTE_EXTEND`, and its mode, owner, times or xattrs set, a truncation, an
+/// overwriting open or any mapping of it made a `NOTE_ATTRIB`. A hole punched (`F_PUNCHHOLE`) is none,
+/// but moves the mtime, which the watch's end compares. A write through a mapping moves no time and is
+/// no event until it is flushed by `msync`, a `NOTE_WRITE`, and the mapping let go of moves the change
+/// time alone: a mapping made after the watch began is seen as made, and one made before needs a
+/// program to have mapped this run's temporary by its name in the moment after it was written. Times
+/// are taken from a clock finer than a microsecond.
+///
+/// A file whose metadata alone a sync sets is not watched here, and is read again: nothing tells of a
+/// program that has it mapped to write from before (macOS refuses `F_SETLEASE` to a process without an
+/// entitlement, and no event says a file was opened), and such a program letting go of its mapping
+/// between the sync's check of the file and its own change would move the change time alone, which
+/// that change then overwrites, so that an edit made through the mapping would never show. APFS and
+/// HFS+ on a local disk: elsewhere every placed file is read again by the next scan.
+#[cfg(target_os = "macos")]
+pub struct WriteWatch {
+    kq: OwnedFd,
+    /// Each file watched, by the number of the watch's own descriptor of it.
+    held: std::collections::HashMap<i32, OwnedFd>,
+    /// Watches that saw something since they were added.
+    touched: std::collections::HashSet<i32>,
+    /// The queue could not be read: nothing can be vouched for.
+    overflowed: bool,
+    /// How many files it may watch at once, each a descriptor.
+    room: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl WriteWatch {
+    pub fn new() -> Option<Self> {
+        Some(Self {
+            kq: rustix::event::kqueue::kqueue().ok()?,
+            held: Default::default(),
+            touched: Default::default(),
+            overflowed: false,
+            room: watch_room(),
+        })
+    }
+
+    /// Watch the file behind `fd`, which this process opened refusing symlinks, for a write, a new size
+    /// or any change of its metadata. `None` on a filesystem another kernel may write through, or with
+    /// no descriptor to spare.
+    pub fn watch(&mut self, fd: BorrowedFd<'_>) -> Option<i32> {
+        use rustix::event::kqueue::{kevent, Event, EventFilter, EventFlags, VnodeEvents};
+        if self.held.len() >= self.room || !watchable(fd) {
+            return None;
+        }
+        let own = rustix::io::fcntl_dupfd_cloexec(fd, 0).ok()?;
+        let wd = own.as_raw_fd();
+        let change = Event::new(
+            EventFilter::Vnode {
+                vnode: wd,
+                flags: VnodeEvents::WRITE | VnodeEvents::EXTEND | VnodeEvents::ATTRIBUTES,
+            },
+            EventFlags::ADD | EventFlags::CLEAR,
+            std::ptr::null_mut(),
+        );
+        let mut none: [std::mem::MaybeUninit<Event>; 0] = [];
+        // SAFETY: `own` is open, and stays so in `held` for as long as its filter is there.
+        let added = unsafe {
+            kevent(
+                &self.kq,
+                &[change],
+                &mut none[..],
+                Some(std::time::Duration::ZERO),
+            )
+        };
+        added.ok()?;
+        // A number this watch held before and let go of: nothing of that file is still to be read.
+        self.touched.remove(&wd);
+        self.held.insert(wd, own);
+        Some(wd)
+    }
+
+    /// Not here: a file whose metadata alone a sync sets is read again (above).
+    pub fn watch_writes(&mut self, _: BorrowedFd<'_>) -> Option<i32> {
+        None
+    }
+
+    pub fn and_metadata(&mut self, _: BorrowedFd<'_>, _: i32) -> bool {
+        false
+    }
+
+    /// Once this run's own last change of the file of `wd` is made, where a watch can end there and say
+    /// at once what the file's record may vouch for (Windows). Not here: the watch goes on until a later
+    /// write would move the timestamps.
+    pub fn finish(&mut self, _: BorrowedFd<'_>, _: i32) -> Option<Option<Stat>> {
+        None
+    }
+
+    /// Whether nothing was written to the file of `wd`, its size or its metadata changed, or a mapping
+    /// of it made, since it was watched.
+    pub fn untouched(&mut self, wd: i32) -> bool {
+        self.read();
+        !self.overflowed && self.held.contains_key(&wd) && !self.touched.contains(&wd)
+    }
+
+    pub fn forget(&mut self, wd: i32) {
+        self.read();
+        // Its filter goes with its descriptor.
+        self.held.remove(&wd);
+        self.touched.remove(&wd);
+    }
+
+    fn read(&mut self) {
+        use rustix::event::kqueue::{kevent, Event, EventFilter};
+        let mut events: Vec<Event> = Vec::with_capacity(64);
+        loop {
+            events.clear();
+            // SAFETY: every filter's descriptor is held open in `held`.
+            let got =
+                unsafe { kevent(&self.kq, &[], &mut events, Some(std::time::Duration::ZERO)) };
+            match got {
+                Ok(0) => return,
+                Ok(_) => {
+                    for e in &events {
+                        if let EventFilter::Vnode { vnode, flags } = e.filter() {
+                            if !flags.is_empty() {
+                                self.touched.insert(vnode);
+                            }
+                        }
+                    }
+                }
+                Err(Errno::INTR) => {}
+                // What could not be read may have been a write.
+                Err(_) => {
+                    self.overflowed = true;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Whether a kqueue watch sees every write to the file behind `fd`: on APFS and HFS+ on a local disk,
+/// whose every write goes through this kernel. Not a network filesystem, nor FUSE, whose writes can come
+/// from elsewhere.
+#[cfg(target_os = "macos")]
+fn watchable(fd: BorrowedFd<'_>) -> bool {
+    const MNT_LOCAL: u32 = 0x0000_1000;
+    let Ok(s) = fs::fstatfs(fd) else {
+        return false;
+    };
+    let name: Vec<u8> = s
+        .f_fstypename
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    s.f_flags & MNT_LOCAL != 0 && matches!(&name[..], b"apfs" | b"hfs")
+}
+
+/// How many files the watch may hold a descriptor of at once: the applier watches some 64 placed files
+/// at a time. macOS starts a process with a soft limit of 256 open files, which a sync's own folders,
+/// files and batches need, so the limit is raised once to what the system allows a process (`OPEN_MAX`,
+/// 10,240, or the hard limit below it); where it stays under 1,024, none, and every placed file is read
+/// again.
+#[cfg(target_os = "macos")]
+fn watch_room() -> usize {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    static ROOM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROOM.get_or_init(|| {
+        const OPEN_MAX: u64 = 10_240;
+        let limit = getrlimit(Resource::Nofile);
+        let most = limit.maximum.map_or(OPEN_MAX, |m| m.min(OPEN_MAX));
+        if limit.current.is_some_and(|c| c < most) {
+            let _ = setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: Some(most),
+                    maximum: limit.maximum,
+                },
+            );
+        }
+        match getrlimit(Resource::Nofile).current {
+            Some(n) if n < 1_024 => 0,
+            _ => 256,
+        }
+    })
+}
+
 /// No watch to be had here: every placed file is read again by the next scan.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 pub struct WriteWatch;
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 impl WriteWatch {
     pub fn new() -> Option<Self> {
         None

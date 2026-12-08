@@ -1180,15 +1180,21 @@ fn replay_outbox(root: &mut Root, client: &Client, report: &mut SyncReport) -> R
     Ok(())
 }
 
-fn update_rows(
+/// The rows a full round's scan changed and nothing has stored yet, stored as they are: before the round
+/// returns or stops short of its adoption, which otherwise stores them under the ID each takes then, as
+/// what the scan read must outlast the round. A dry run may store them too.
+fn store_unstored(
     root: &mut Root,
-    rows: &mut BTreeMap<ObjectId, Row>,
-    identified: &crate::identify::Identified,
-    base: &Tree,
+    rows: &BTreeMap<ObjectId, Row>,
+    unstored: &mut Vec<ObjectId>,
 ) -> Result<()> {
-    let changed = rows_after_scan(rows, identified, base);
-    let list: Vec<(ObjectId, &Row)> = changed.iter().map(|id| (*id, &rows[id])).collect();
-    root.state.keep_reads(|s| s.store_rows(&list, &[]))
+    let list: Vec<(ObjectId, &Row)> = unstored
+        .iter()
+        .filter_map(|id| rows.get(id).map(|r| (*id, r)))
+        .collect();
+    root.state.keep_reads(|s| s.store_rows(&list, &[]))?;
+    unstored.clear();
+    Ok(())
 }
 
 /// What a scan says of each row it found: its fingerprint, content and metadata, and that what it was
@@ -1231,18 +1237,24 @@ fn rows_after_scan(
 }
 
 /// A new local object recognised as a remote one takes the remote identity. One the server does not
-/// have is starting over, and shares nothing with it yet.
+/// have is starting over, and shares nothing with it yet. Stored together with the rows the round's scan
+/// changed, `unstored`, each under the ID it has now: a join writes each file's row once here, where it
+/// wrote it under the scan's ID and then again under the server's.
 fn adopt_rows(
     root: &mut Root,
     rows: &mut BTreeMap<ObjectId, Row>,
+    unstored: &mut Vec<ObjectId>,
     adopted: &BTreeMap<ObjectId, ObjectId>,
     base: &Tree,
     remote: &Tree,
 ) -> Result<()> {
-    if adopted.is_empty() {
+    if adopted.is_empty() && unstored.is_empty() {
         return Ok(());
     }
-    let mut changed = Vec::new();
+    let mut changed: Vec<ObjectId> = unstored
+        .drain(..)
+        .map(|id| adopted.get(&id).copied().unwrap_or(id))
+        .collect();
     let mut gone = Vec::new();
     for (x, y) in adopted {
         if let Some(mut row) = rows.remove(x) {
@@ -1283,7 +1295,11 @@ fn adopt_rows(
             gone.push(*x);
         }
     }
-    let list: Vec<(ObjectId, &Row)> = changed.iter().map(|id| (*id, &rows[id])).collect();
+    let changed: BTreeSet<ObjectId> = changed.into_iter().collect();
+    let list: Vec<(ObjectId, &Row)> = changed
+        .iter()
+        .filter_map(|id| rows.get(id).map(|r| (*id, r)))
+        .collect();
     root.state.store_rows(&list, &gone)
 }
 
@@ -2000,6 +2016,8 @@ fn sync_full(
         let plan: Plan;
         let unstable: bool;
         let seen_now: HashMap<ObjectId, Option<Hash>>;
+        // The rows a full round's scan changed, not yet stored.
+        let mut unstored: Vec<ObjectId> = Vec::new();
         let mut held: Option<(&BTreeSet<ObjectId>, &BTreeSet<ObjectId>)> = None;
         let thinking;
         if let Some(r) = part {
@@ -2195,7 +2213,8 @@ fn sync_full(
             // Every node is in `identified` now, and the scan's own copy of the tree can go.
             scanned.nodes = Vec::new();
             scanned.new_manifests = Vec::new();
-            update_rows(&mut root, rows, &identified, &view.base)?;
+            // Stored with the adoption, or before any return short of it.
+            unstored = rows_after_scan(rows, &identified, &view.base);
             // Found here means held, however that came about. Not found, and given up, is no delete.
             view.settle(rows);
             hit("sync.identified");
@@ -2209,6 +2228,7 @@ fn sync_full(
                 0,
             );
             if let Some(hold) = hold.filter(|h| !(h.overridable && opts.allow_mass_delete)) {
+                store_unstored(&mut root, rows, &mut unstored)?;
                 let report = SyncReport {
                     outcome: SyncOutcome::Paused(hold.why),
                     ..report
@@ -2288,6 +2308,7 @@ fn sync_full(
         }
 
         if opts.dry_run {
+            store_unstored(&mut root, rows, &mut unstored)?;
             let cur = cur_from_identified(&plan.local, &identified.scanned, &plan.adopted);
             let from: Topo = cur
                 .iter()
@@ -2324,6 +2345,8 @@ fn sync_full(
             rows,
         );
         if !kept_out.is_empty() {
+            // The record of a copy kept out names its row, which is there first.
+            store_unstored(&mut root, rows, &mut unstored)?;
             selection.store(&root)?;
             for path in &kept_out {
                 report.events.push(format!(
@@ -2333,7 +2356,14 @@ fn sync_full(
             }
         }
 
-        adopt_rows(&mut root, rows, &plan.adopted, &view.base, &view.remote)?;
+        adopt_rows(
+            &mut root,
+            rows,
+            &mut unstored,
+            &plan.adopted,
+            &view.base,
+            &view.remote,
+        )?;
         let cur = cur_from_identified(&plan.local, &identified.scanned, &plan.adopted);
         // What the merge was given has served: from here on the plan and the disk say it all.
         drop(identified);

@@ -8,6 +8,14 @@
   alone; finding more than a quarter of the tree changed, it takes the whole tree instead, and that second look
   read every changed file again, as nothing of the first was kept: every file of a tree whose times all moved
   was read twice. The second look now takes what the first one read, and reads only what changed since.
+- On a Mac a file a sync brings down is no longer read again by the next scan, as on Linux and Windows: a
+  kqueue watch on each, from its last write until a later write would show in its times, lets its record
+  vouch for it. Every file downloaded was read twice, a second pass over all of it after a big download. A
+  file whose metadata alone a sync sets is still read again there, as macOS gives a program no way to tell
+  that another has it mapped to write.
+- A join writes each file's record once before applying, not twice: the records its scan made are stored
+  together with the server's identity each file takes, where they were stored first under an identity of the
+  device's own and then moved.
 
 ## 0.1.39 2026-12-09
 

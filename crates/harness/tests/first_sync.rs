@@ -834,8 +834,6 @@ fn inner_room() {
 
 // --- The download: not read back ---
 
-/// Linux and Windows: on macOS no watch is had, and every placed file is read again, as before.
-#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_download_is_not_read_again() {
     let sb = Sandbox::on_disk("not-read-again");
@@ -1015,8 +1013,7 @@ fn metadata_kinds() -> Vec<bool> {
     }
 }
 
-/// Linux and Windows: on macOS no watch is had, and a file whose metadata a sync set is read again, as
-/// before.
+/// Linux and Windows: on macOS a file whose metadata a sync set is read again (fsops.rs `WriteWatch`).
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn metadata_set_in_place_is_not_read_again() {
@@ -1121,15 +1118,15 @@ fn an_edit_while_a_files_metadata_is_set_is_sent(shard: Shard) {
 
 shards!(an_edit_while_a_files_metadata_is_set_is_sent: s01 s02 s03 s04 s05 s06 s07 s08);
 
-/// A shared writable mapping of a file, in this process, from before the sync.
-#[cfg(target_os = "linux")]
+/// A shared writable mapping of a file, in this process.
+#[cfg(unix)]
 struct Mapping {
     at: *mut u8,
     len: usize,
     _file: std::fs::File,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Mapping {
     fn new(path: &Path, len: usize) -> Self {
         use std::os::fd::AsRawFd;
@@ -1167,7 +1164,7 @@ impl Mapping {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for Mapping {
     fn drop(&mut self) {
         extern "C" {
@@ -1212,6 +1209,50 @@ fn a_write_through_a_mapping_held_from_before_the_sync_is_sent() {
         run.text()
     );
     assert_eq!(mode_of(&a.path("f")) & 0o777, 0o640);
+}
+
+/// A program maps a file the moment it arrives, while the watch that would let its record vouch for it
+/// is on, writes through the mapping and lets go of it, longer before the watch ends than a write's
+/// window: no system call writes, so no write is seen, and on macOS such a write moves no time and
+/// letting go of the mapping the change time alone, which is old enough by the watch's end to settle,
+/// and which the end does not compare. The mapping made is seen there, as Linux sees the mtime the write
+/// moves, and the edit goes up, as the file or, made before the sync recorded what it placed, as a
+/// conflict copy of it.
+#[cfg(unix)]
+#[test]
+fn a_write_through_a_mapping_of_a_file_just_placed_is_sent() {
+    let sb = Sandbox::on_disk("mapped-as-placed");
+    let server = Server::start(sb.path("server"));
+    let a = Device::new(&sb, &server, "a");
+    let b = Device::new(&sb, &server, "b");
+    a.write("f", token::make(1, 8192));
+    a.synced();
+    let edit = b"edited through a mapping";
+    let run = sync_with_gap(
+        &sb,
+        &b,
+        "apply.created",
+        // A window of a tenth of a second, which the time from the mapping's end to the watch's is past.
+        &[("CAIRN_FP_TUNE", "apply.watch_window_ns=100000000")],
+        || {
+            let map = Mapping::new(&b.path("f"), 8192);
+            map.write(edit);
+            drop(map);
+            std::thread::sleep(Duration::from_millis(600));
+        },
+    );
+    assert!(run.ok(), "{}", run.text());
+    converge(&[&a, &b]);
+    let kept: Vec<String> = std::iter::once("f".to_string())
+        .chain(a.conflict_copies("", "f"))
+        .filter(|name| a.read(name).starts_with(edit))
+        .collect();
+    assert_eq!(
+        kept.len(),
+        1,
+        "the edit through the mapping went up: {}",
+        run.text()
+    );
 }
 
 // --- A new device reads a big journal in several answers ---
