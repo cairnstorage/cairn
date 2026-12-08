@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+**Fixed:**
+
+- A sync where much changed at once reads each changed file once, not twice. A sync first looks at what changed
+  alone; finding more than a quarter of the tree changed, it takes the whole tree instead, and that second look
+  read every changed file again, as nothing of the first was kept: every file of a tree whose times all moved
+  was read twice. The second look now takes what the first one read, and reads only what changed since.
+
 ## 0.1.39 2026-12-09
 
 **Fixed:**

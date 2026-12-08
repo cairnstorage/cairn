@@ -1215,6 +1215,77 @@ fn where_the_ledger_cannot_vouch_it_is_rebuilt_or_the_whole_tree_taken() {
     assert_eq!(b.read("f1"), b"edited again");
 }
 
+/// A round on what changed that finds too much of it hands what its scan read on to the round that takes
+/// the whole tree, which reads none of it again: with every file's times moved, each is read once, not
+/// twice. A file changed after the first scan is still read again, as its fingerprint says.
+#[test]
+fn a_round_that_takes_the_whole_tree_reads_nothing_its_scan_read() {
+    const FILES: usize = 60;
+    let (_sb, _s, a, b) = pair("incr-handed");
+    for i in 0..FILES {
+        a.write(&format!("d{}/f{i}", i % 6), format!("file {i}"));
+    }
+    a.synced();
+    incremental(&a);
+    for i in 0..FILES {
+        set_mtime(
+            &a.path(&format!("d{}/f{i}", i % 6)),
+            1_700_000_000 + i as i64,
+            0,
+        );
+    }
+    // Older than the scan's look by more than a write's window, so that what it read vouches.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let (run, steps) = logged(&a, &[("CAIRN_FP_INCR_LIMIT", "10")]);
+    whole(&run, "more than taking the whole tree costs");
+    assert_eq!(
+        count(&steps, "scan.file.reading"),
+        FILES,
+        "each file read once: {}",
+        run.text()
+    );
+    // Then one changed between the two scans: read again by the second, and its edit is what goes up.
+    for i in 0..FILES {
+        set_mtime(
+            &a.path(&format!("d{}/f{i}", i % 6)),
+            1_710_000_000 + i as i64,
+            0,
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let gate = a.root.with_extension("gate");
+    std::fs::create_dir(&gate).unwrap();
+    let spec = format!("sync.incr.declined:{}", gate.display());
+    let device = a.clone();
+    let worker = std::thread::spawn(move || {
+        logged(
+            &device,
+            &[("CAIRN_FP_INCR_LIMIT", "10"), ("CAIRN_FP_PAUSE", &spec)],
+        )
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !gate.join("reached").exists() {
+        assert!(std::time::Instant::now() < deadline, "no round declined");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    a.write("d0/f0", "edited between the scans");
+    std::fs::write(gate.join("go"), b"").unwrap();
+    let (run, steps) = worker.join().unwrap();
+    std::fs::remove_dir_all(&gate).unwrap();
+    whole(&run, "more than taking the whole tree costs");
+    assert_eq!(
+        count(&steps, "scan.file.reading"),
+        FILES + 1,
+        "{}",
+        run.text()
+    );
+    b.synced();
+    assert_eq!(b.read("d0/f0"), b"edited between the scans");
+    let (run, steps) = logged(&a, &[]);
+    assert!(run.ok(), "{}", run.text());
+    assert_eq!(count(&steps, "scan.file.reading"), 0, "{}", run.text());
+}
+
 /// `cairn exclude` on a root big enough that taking it whole shows: the sync after it rebuilds the ledger,
 /// and every later one looks at what changed and not at the thousands of files beside it. A copy taken
 /// from here with `--remove-local`, generated again at its path and moved; a copy left here, changed and

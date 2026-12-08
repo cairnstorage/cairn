@@ -274,7 +274,9 @@ finish; when the journal's operations besides notes, the set or
 what a rebuild finds unsettled comes to more than a quarter of the tree, the set counting only what the state
 holds something of, so not the ID a join's adoption leaves behind for each file it took in; when the journal
 does not replay on the part loaded; when a round on a rebuilt ledger cannot go on either, or a rebuild finds
-records going out of view while the journal moves things; or after four widenings. A copy kept by `cairn
+records going out of view while the journal moves things; or after four widenings. What the round's scan read
+before it gave way, the full sync's scan of that round takes as read, as from the row the round would have
+stored, so a sync where much changed reads each file once. A copy kept by `cairn
 exclude` is no reason for it: the scan leaves out an entry at a copy's path or inode, or keeps one this device
 holds there, as the ledger, what was written since and the journal say the full sync would; the round loads
 everything either tree may have along that path and every row at that inode, asks again as the full sync asks

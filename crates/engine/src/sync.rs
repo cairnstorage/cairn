@@ -1868,10 +1868,12 @@ fn sync_full(
     let mut widened = crate::scope::Folders::new();
     let mut scope_widenings = 0;
     let mut scope = opts.scope.clone();
+    let mut read_now = ReadThisRound::new();
     let finish = loop {
         report.rounds += 1;
         crate::progress::round(report.rounds);
         round_work = std::time::Duration::ZERO;
+        read_now.clear();
         if report.rounds > MAX_ROUNDS {
             let at = last_changing
                 .as_ref()
@@ -1934,6 +1936,7 @@ fn sync_full(
                 (check, again),
                 (scope.as_ref(), &widened),
                 (read_only, opts.allow_mass_delete, opts.dry_run),
+                &mut read_now,
             )? {
                 Ok(r) => {
                     part = Some(r);
@@ -2073,9 +2076,20 @@ fn sync_full(
                 && !opts.dry_run
                 && (crate::steady::oracle() || root.state.generation()? == generation);
             scanned = {
+                // What this round's scan on what changed read, before it gave way, over the rows.
                 let by_inode: HashMap<(u64, u64), Known> = rows
                     .values()
                     .map(|r| ((r.fp.dev, r.fp.ino), r.known()))
+                    .chain(read_now.iter().map(|(key, (fp, content, metadata))| {
+                        let known = Known {
+                            fp,
+                            racy: false,
+                            incomplete: false,
+                            content: content.clone(),
+                            scan: Some(metadata),
+                        };
+                        (*key, known)
+                    }))
                     .collect();
                 scan_stable(
                     &mut root,
@@ -2094,6 +2108,7 @@ fn sync_full(
                 )?
                 .ok_or_else(|| anyhow!("a scan given the whole tree came back without one"))?
             };
+            read_now.clear();
             report.scan_time += scan_started.elapsed();
             round_work += scan_started.elapsed();
             if digest {
@@ -2688,6 +2703,13 @@ fn sync_full(
     report.compact_due = !opts.dry_run && root.state.compaction_due();
     Ok((report, trace))
 }
+/// What a round on what changed read of each file, by inode, its manifest stored: taken as read by the
+/// round on the whole tree should that round give way to it, as from the row it would have stored, so
+/// that a sync where much changed reads each changed file once and not twice. This round's alone: an
+/// earlier round's apply may have moved a file on from what its scan read.
+type ReadThisRound =
+    HashMap<(u64, u64), (crate::state::Fingerprint, Content, cairn_protocol::Metadata)>;
+
 /// The base and rows whole, for rounds that take the whole tree, and the server's tree once the journal
 /// has brought something: until then, the base.
 struct Whole {
@@ -2834,6 +2856,7 @@ fn incremental_head(
     (check, again): (bool, bool),
     (scope, widened): (Option<&crate::scope::Source>, &crate::scope::Folders),
     (read_only, allow_mass_delete, dry_run): (bool, bool, bool),
+    read_now: &mut ReadThisRound,
 ) -> Result<std::result::Result<Ready, Declined>> {
     use crate::incr::{self, Before};
     // The state as the full sync would read it, for the oracle, before this round writes anything.
@@ -3141,6 +3164,28 @@ fn incremental_head(
     let unstable = scanned.unstable;
 
     let sorting = incr::Sorting::new(&before, &marked_inodes);
+    {
+        use crate::scan::KnownRows;
+        for (k, n) in scanned.nodes.iter().enumerate() {
+            if !matches!(n.content, Content::File { .. })
+                || n.racy
+                || n.metadata_incomplete
+                || scanned.vouched(scanned.seq(k))
+            {
+                continue;
+            }
+            let key = (n.fp.dev, n.fp.ino);
+            // What the ledger or a row written since vouched for was not read, and the full round's rows
+            // speak for it themselves.
+            if sorting
+                .known(&key)
+                .is_some_and(|l| l.vouches_for(&n.fp) && l.content == n.content)
+            {
+                continue;
+            }
+            read_now.insert(key, (n.fp.clone(), n.content.clone(), n.metadata.clone()));
+        }
+    }
     let c = incr::classify(&sorting, &scanned);
     let rules = selection.by_place();
     let limit = session.limit();
