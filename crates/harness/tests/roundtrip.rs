@@ -46,7 +46,10 @@ fn build(root: &Path) {
     std::fs::write(p("private"), b"secret").unwrap();
     chmod(&p("private"), 0o600);
     std::fs::write(p("sticky"), b"x").unwrap();
-    chmod(&p("sticky"), 0o1644);
+    // macOS lets only root set the sticky bit on a file (EFTYPE).
+    if !cfg!(target_os = "macos") || is_root() {
+        chmod(&p("sticky"), 0o1644);
+    }
     std::fs::create_dir(p("setgid-dir")).unwrap();
     chmod(&p("setgid-dir"), 0o2775);
     std::fs::create_dir(p("sticky-dir")).unwrap();
@@ -83,14 +86,21 @@ fn build(root: &Path) {
         .unwrap();
 
     // Names as bytes: not UTF-8, newline, spaces, a leading dash, near the length limit, case pairs,
-    // and the names other sync tools drop.
-    std::fs::write(root.join(OsStr::from_bytes(b"not-utf8-\xff\xfe")), b"latin").unwrap();
+    // and the names other sync tools drop. APFS holds neither the first nor, folding case as it does
+    // unless made otherwise, a pair: on macOS the tree is what it holds, every other part the same.
+    if !cfg!(target_os = "macos") {
+        std::fs::write(root.join(OsStr::from_bytes(b"not-utf8-\xff\xfe")), b"latin").unwrap();
+    }
     std::fs::write(p("new\nline"), b"nl").unwrap();
     std::fs::write(p("with spaces and :colons:"), b"sp").unwrap();
     std::fs::write(p("-dash"), b"d").unwrap();
     std::fs::write(p(&"n".repeat(255)), b"long").unwrap();
-    std::fs::write(p("File.txt"), b"upper").unwrap();
     std::fs::write(p("file.txt"), b"lower").unwrap();
+    if !cfg!(target_os = "macos") {
+        std::fs::write(p("File.txt"), b"upper").unwrap();
+    }
+    // A name decomposed, as macOS writes one, which APFS keeps as it was given.
+    std::fs::write(p("cafe\u{301}"), b"nfd").unwrap();
     for ignored_elsewhere in [
         "node_modules",
         ".venv",
@@ -193,7 +203,6 @@ fn build_as_root(root: &Path) {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "its tree holds names APFS refuses")]
 fn every_metadata_type_round_trips_through_the_server() {
     let sb = Sandbox::on_disk("roundtrip");
     let server = Server::start(sb.path("server"));
@@ -255,7 +264,6 @@ fn every_metadata_type_round_trips_through_the_server() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "its tree holds names APFS refuses")]
 fn a_second_device_gets_the_same_tree_under_its_default_policy() {
     let sb = Sandbox::on_disk("roundtrip-two");
     let server = Server::start(sb.path("server"));

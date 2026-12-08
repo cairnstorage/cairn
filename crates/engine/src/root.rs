@@ -59,6 +59,9 @@ pub struct Root {
     pub state_dir: Dir,
     pub config: Config,
     pub state: State,
+    /// The system numbers this root's volume otherwise than its rows say, which this process now takes
+    /// as the same (renumber.rs): what to say so, the first time.
+    pub renumbered: Option<String>,
     /// An exclusive lock for this process's life: one sync per root at a time.
     _lock: File,
 }
@@ -254,12 +257,18 @@ impl Root {
             .context("read the configuration")?;
         state_dir.ensure_dir(b"stage", 0o700)?;
         state_dir.ensure_dir(b"chunks", 0o700)?;
+        // Before anything here takes an inode's number.
+        #[cfg(unix)]
+        let renumbered = crate::renumber::follow(&dir, &state)?;
+        #[cfg(not(unix))]
+        let renumbered = None;
         Ok(Self {
             path: path.to_path_buf(),
             dir,
             state_dir,
             config,
             state,
+            renumbered,
             _lock: lock,
         })
     }

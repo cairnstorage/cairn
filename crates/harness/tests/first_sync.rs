@@ -864,6 +864,56 @@ fn a_download_is_not_read_again() {
     converge(&[&a, &b]);
 }
 
+/// A restart that numbers the root's volume otherwise, as macOS does to every volume mounted after one
+/// more at a boot, reads nothing again: each row holds the number it was read on, and the root's row says
+/// it is the same volume. What changed meanwhile is read and sent all the same, and a restart back to the
+/// first number reads nothing either. Before, a Mac read its whole tree again after each restart.
+#[cfg(unix)]
+#[test]
+fn a_volume_numbered_otherwise_after_a_restart_is_not_read_again() {
+    let sb = Sandbox::on_disk("renumbered");
+    let server = Server::start(sb.path("server"));
+    let a = Device::new(&sb, &server, "a");
+    let b = Device::new(&sb, &server, "b");
+    many_files(&a, 20);
+    a.synced();
+    b.synced();
+    // Past the window in which a file read may still be written unseen, and read again once.
+    std::thread::sleep(Duration::from_millis(300));
+    a.synced();
+    let reads = |n: u32, by: Option<&str>| {
+        let log = sb.path(&format!("steps-{n}"));
+        let tune = by.map(|by| format!("fsops.renumber_by={by}"));
+        let mut env = vec![("CAIRN_FP_LOG", log.to_str().unwrap())];
+        if let Some(tune) = &tune {
+            env.push(("CAIRN_FP_TUNE", tune.as_str()));
+        }
+        let run = a.sync_env(&env).expect_ok();
+        (count(&steps(&log), "scan.file.reading"), steps(&log), run)
+    };
+    let (n, _, _) = reads(1, None);
+    assert_eq!(
+        n, 0,
+        "an unchanged tree is read again with nothing renumbered"
+    );
+
+    let (n, got, run) = reads(2, Some("7"));
+    assert_eq!(n, 0, "{}", run.text());
+    assert_eq!(count(&got, "root.renumbered"), 1, "{got:?}");
+
+    a.write("d1/f1", "changed while the system was down");
+    std::thread::sleep(Duration::from_millis(300));
+    let (n, _, run) = reads(3, Some("9"));
+    assert_eq!(n, 1, "only what changed is read: {}", run.text());
+    b.synced();
+    assert_eq!(b.read("d1/f1"), b"changed while the system was down");
+
+    let (n, got, run) = reads(4, None);
+    assert_eq!(n, 0, "{}", run.text());
+    assert_eq!(count(&got, "root.renumbered"), 0, "{got:?}");
+    converge(&[&a, &b]);
+}
+
 /// A program writing a file that has just arrived, while the sync that placed it is busy, as one blocked in
 /// an fsync, a long apply, or paused here: it waits for nothing, and its edit, size and time kept, goes up.
 #[test]

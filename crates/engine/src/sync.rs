@@ -158,6 +158,9 @@ pub struct SyncReport {
     pub compact_due: bool,
     /// What opening the state for this sync moved it from an older build's layout, for the log.
     pub migrated: Option<String>,
+    /// The system numbers the root's volume otherwise than its rows say since it started, which this
+    /// process takes as the same: for the log, once (renumber.rs).
+    pub renumbered: Option<String>,
     /// The folder was renamed on the server, and this root's configuration follows it now: what to
     /// say so.
     pub followed: Option<String>,
@@ -202,6 +205,7 @@ impl SyncReport {
             bytes_read: 0,
             compact_due: false,
             migrated: None,
+            renumbered: None,
             followed: None,
             read_only: false,
             exclusions: None,
@@ -1671,6 +1675,7 @@ fn sync_once(path: &Path, opts: &SyncOptions) -> Result<SyncReport> {
         }
     };
     report.migrated = root.state.migrated().map(|m| m.to_string());
+    report.renumbered = root.renumbered.take();
     if opts.dry_run {
         root.state.refuse_writes()?;
     }
@@ -1735,6 +1740,7 @@ fn sync_once(path: &Path, opts: &SyncOptions) -> Result<SyncReport> {
         hit("sync.fast");
         fast.report.compact_due = root.state.compaction_due();
         fast.report.migrated = report.migrated.clone();
+        fast.report.renumbered = report.renumbered.clone();
         fast.report.followed = report.followed.clone();
         fast.report.read_only = client.read_only();
         fast.report.exclusions = Some(exclusions);

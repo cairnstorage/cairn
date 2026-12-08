@@ -1272,6 +1272,9 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
                 if let Some(m) = &report.migrated {
                     log(m);
                 }
+                if let Some(m) = &report.renumbered {
+                    log(m);
+                }
                 if let Some(m) = &report.followed {
                     log(m);
                 }

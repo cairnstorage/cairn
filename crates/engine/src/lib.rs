@@ -22,6 +22,8 @@ pub mod rebuild;
 pub mod record;
 pub mod refusal;
 pub mod registry;
+#[cfg(unix)]
+pub mod renumber;
 pub mod restore;
 pub mod root;
 pub mod scan;

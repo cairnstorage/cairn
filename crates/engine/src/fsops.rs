@@ -238,6 +238,15 @@ pub struct Stat {
     pub mnt_id: u64,
 }
 
+/// The number a `Stat` gives the volume the system numbers `raw`: its own, or the one the root's rows
+/// were recorded with when the system has numbered it otherwise since (renumber.rs). A test moves every
+/// number by `fsops.renumber_by`, as a restart that mounts another volume first does.
+fn device(raw: u64) -> u64 {
+    static BY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let by = *BY.get_or_init(|| cairn_failpoint::tuned("fsops.renumber_by", 0));
+    crate::renumber::as_recorded(raw.wrapping_add(by))
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn stamp(t: rustix::fs::StatxTimestamp) -> Timestamp {
     Timestamp {
@@ -253,7 +262,7 @@ fn from_statx(s: Statx) -> Stat {
         mode: u32::from(s.stx_mode) & 0o7777,
         uid: s.stx_uid,
         gid: s.stx_gid,
-        dev: (u64::from(s.stx_dev_major) << 32) | u64::from(s.stx_dev_minor),
+        dev: device((u64::from(s.stx_dev_major) << 32) | u64::from(s.stx_dev_minor)),
         ino: s.stx_ino,
         nlink: u64::from(s.stx_nlink),
         size: s.stx_size,
@@ -280,7 +289,7 @@ fn from_stat(s: fs::Stat) -> Stat {
         mode: u32::from(s.st_mode) & 0o7777,
         uid: s.st_uid,
         gid: s.st_gid,
-        dev: s.st_dev as u64,
+        dev: device(s.st_dev as u64),
         ino: s.st_ino,
         nlink: u64::from(s.st_nlink),
         size: s.st_size as u64,
@@ -334,6 +343,10 @@ pub fn open_for_writing(fd: BorrowedFd<'_>) -> Option<bool> {
     extern "C" {
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     }
+    // A test's filesystem without leases, as NFS, SMB and FUSE are.
+    if cairn_failpoint::unsupported("fs.lease") {
+        return None;
+    }
     const F_SETSIG: c_int = 10;
     const F_SETLEASE: c_int = 1024;
     const F_RDLCK: c_int = 0;
@@ -379,6 +392,156 @@ pub fn open_for_writing(fd: BorrowedFd<'_>) -> Option<bool> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 pub fn open_for_writing(_: BorrowedFd<'_>) -> Option<bool> {
+    None
+}
+
+/// Whether a process this one can see has this file open for writing, by every process's open files:
+/// where the kernel has no cheaper answer, macOS and a Linux filesystem without leases, for a file just
+/// emptied, which is what a program saving it leaves while it writes. Costly, a look at each open file
+/// of each process, so asked of nothing else. `Some(true)`, or `None` when none is seen, which proves
+/// nothing: another user's processes, and on a shared filesystem another machine's, are out of sight.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn seen_writing(fd: BorrowedFd<'_>) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let st = fs::fstat(fd).ok()?;
+    // A path to tell the few descriptors worth a `stat` from the rest, which on a network filesystem
+    // could each cost a round trip.
+    let path = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()?;
+    for process in std::fs::read_dir("/proc").ok()?.flatten() {
+        let pid = process.file_name();
+        if !pid.as_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let Ok(open) = std::fs::read_dir(process.path().join("fd")) else {
+            continue;
+        };
+        for one in open.flatten() {
+            if std::fs::read_link(one.path()).ok().as_ref() != Some(&path) {
+                continue;
+            }
+            let same = std::fs::metadata(one.path())
+                .is_ok_and(|m| (m.dev(), m.ino()) == (st.st_dev, st.st_ino));
+            let info = process.path().join("fdinfo").join(one.file_name());
+            // `flags:` in octal; its access mode is the low two bits, 1 to write and 2 to read and write.
+            let writes = std::fs::read_to_string(info).ok().is_some_and(|text| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix("flags:"))
+                    .and_then(|f| u32::from_str_radix(f.trim(), 8).ok())
+                    .is_some_and(|flags| flags & 3 != 0)
+            });
+            if same && writes {
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
+/// As on Linux, by libproc, as `lsof` asks: each process's descriptors, and of each one on a file
+/// what it is and how it was opened.
+#[cfg(target_os = "macos")]
+pub fn seen_writing(fd: BorrowedFd<'_>) -> Option<bool> {
+    use std::ffi::{c_int, c_void};
+    extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, size: c_int) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            size: c_int,
+        ) -> c_int;
+        fn proc_pidfdinfo(
+            pid: c_int,
+            fd: c_int,
+            flavor: c_int,
+            buffer: *mut c_void,
+            size: c_int,
+        ) -> c_int;
+    }
+    const PROC_PIDLISTFDS: c_int = 1;
+    const PROX_FDTYPE_VNODE: u32 = 1;
+    const PROC_PIDFDVNODEINFO: c_int = 1;
+    const FWRITE: u32 = 2;
+    /// `struct proc_fdinfo`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Descriptor {
+        fd: i32,
+        kind: u32,
+    }
+    /// `struct vnode_fdinfo`, 176 bytes: `pfi.fi_openflags` at 0, `pvi.vi_stat.vst_dev` at 24 and
+    /// `vst_ino` at 32 (sys/proc_info.h).
+    #[repr(C, align(8))]
+    struct VnodeInfo([u8; 176]);
+    let st = fs::fstat(fd).ok()?;
+    let (dev, ino) = (st.st_dev as u32, st.st_ino);
+    // SAFETY: each call writes at most the size it is given into a buffer of that size, and says how
+    // much it wrote; nothing past that is read.
+    unsafe {
+        let n = proc_listallpids(std::ptr::null_mut(), 0);
+        if n <= 0 {
+            return None;
+        }
+        // Room for processes started since.
+        let mut pids: Vec<c_int> = vec![0; n as usize + 64];
+        let size = (pids.len() * std::mem::size_of::<c_int>()) as c_int;
+        let n = proc_listallpids(pids.as_mut_ptr().cast(), size);
+        if n <= 0 {
+            return None;
+        }
+        pids.truncate(n as usize);
+        let unit = std::mem::size_of::<Descriptor>();
+        let mut fds: Vec<Descriptor> = Vec::new();
+        let mut info = VnodeInfo([0; 176]);
+        for pid in pids {
+            let need = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0);
+            if need <= 0 {
+                // Another user's, or gone.
+                continue;
+            }
+            fds.clear();
+            fds.resize(need as usize / unit + 16, Descriptor::default());
+            let got = proc_pidinfo(
+                pid,
+                PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                (fds.len() * unit) as c_int,
+            );
+            if got <= 0 {
+                continue;
+            }
+            for d in &fds[..got as usize / unit] {
+                if d.kind != PROX_FDTYPE_VNODE {
+                    continue;
+                }
+                let size = std::mem::size_of::<VnodeInfo>() as c_int;
+                let wrote = proc_pidfdinfo(
+                    pid,
+                    d.fd,
+                    PROC_PIDFDVNODEINFO,
+                    (&mut info as *mut VnodeInfo).cast(),
+                    size,
+                );
+                if wrote != size {
+                    continue;
+                }
+                let b = &info.0;
+                let flags = u32::from_ne_bytes(b[0..4].try_into().ok()?);
+                let at_dev = u32::from_ne_bytes(b[24..28].try_into().ok()?);
+                let at_ino = u64::from_ne_bytes(b[32..40].try_into().ok()?);
+                if (at_dev, at_ino) == (dev, ino) && flags & FWRITE != 0 {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+pub fn seen_writing(_: BorrowedFd<'_>) -> Option<bool> {
     None
 }
 
@@ -1081,6 +1244,32 @@ mod tests {
         assert_eq!(open_for_writing(read.as_fd()), Some(true));
         drop(writer);
         assert_eq!(open_for_writing(read.as_fd()), Some(false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where no lease answers, the processes' open files do: this one's writer among them, and a reader
+    /// not taken for one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_file_open_for_writing_is_seen_among_the_processes_open_files() {
+        let dir = std::env::temp_dir().join(format!("cairn-seen-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("f");
+        std::fs::write(&path, b"x").unwrap();
+        let read = std::fs::File::open(&path).unwrap();
+        let other = std::fs::File::open(&path).unwrap();
+        assert_eq!(seen_writing(read.as_fd()), None);
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert_eq!(seen_writing(read.as_fd()), Some(true));
+        drop(writer);
+        assert_eq!(seen_writing(read.as_fd()), None);
+        let appending = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        assert_eq!(seen_writing(read.as_fd()), Some(true));
+        drop((appending, other));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

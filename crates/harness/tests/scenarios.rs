@@ -1371,8 +1371,9 @@ fn a_file_emptied_by_a_program_still_writing_it_is_not_sent_empty() {
     assert!(run.text().contains("emptied"), "{}", run.text());
     b.synced();
     assert_eq!(b.read("doc"), b"the first version\n");
-    // However long the program takes: the kernel says it still has the file open.
-    #[cfg(any(target_os = "linux", windows))]
+    // However long the program takes: the kernel says it still has the file open, or on macOS the
+    // processes' open files do.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         std::thread::sleep(std::time::Duration::from_millis(2200));
         let run = a.sync();
@@ -1383,6 +1384,35 @@ fn a_file_emptied_by_a_program_still_writing_it_is_not_sent_empty() {
     saving.write_all(b"the second version\n").unwrap();
     drop(saving);
     a.synced();
+    b.synced();
+    assert_eq!(b.read("doc"), b"the second version\n");
+}
+
+/// As above on a filesystem that has no leases, NFS, SMB or FUSE: the processes' open files say the
+/// program still has it open, however long it takes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_emptied_where_no_lease_is_had_waits_for_the_program_writing_it() {
+    use std::io::Write;
+    let (_sb, _s, a, b) = pair("emptied-no-lease");
+    let no_lease = [("CAIRN_FP_UNSUPPORTED", "fs.lease")];
+    a.write("doc", "the first version\n");
+    a.synced();
+    b.synced();
+    let mut saving = std::fs::File::create(a.path("doc")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2400));
+    let run = a.sync_env(&no_lease);
+    assert_eq!(run.code, Some(3), "{}", run.text());
+    assert!(
+        run.text().contains("still has it open to write"),
+        "{}",
+        run.text()
+    );
+    b.synced();
+    assert_eq!(b.read("doc"), b"the first version\n");
+    saving.write_all(b"the second version\n").unwrap();
+    drop(saving);
+    a.sync_env(&no_lease).expect_ok();
     b.synced();
     assert_eq!(b.read("doc"), b"the second version\n");
 }

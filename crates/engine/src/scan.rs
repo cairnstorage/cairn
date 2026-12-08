@@ -28,7 +28,10 @@ const STABLE_WINDOW_NS: i128 = 250_000_000;
 /// A file another program has open for writing, or one emptied a moment ago, is in the middle of being
 /// written until this long after its last change, however steady it reads: on a busy machine a writer
 /// can stall for longer than the stable window between emptying a file and filling it. An emptied file
-/// that is still open for writing waits for the writer however long it takes.
+/// that is still open for writing waits for the writer however long it takes: the kernel says so on
+/// Linux and Windows, and elsewhere a look at the processes' open files (`fsops::seen_writing`). One
+/// stalled longer than this at a size above zero is taken as it is, and its next write as a change
+/// after it: a program that keeps a file open, a log or a database, would otherwise never be synced.
 const WRITER_WINDOW_NS: i128 = 2_000_000_000;
 
 /// How often a file that changed under a read is tried again within one scan.
@@ -1159,7 +1162,12 @@ impl Walk<'_> {
                 .rows
                 .known(&(st.dev, st.ino))
                 .is_some_and(|row| row.fp.size > 0);
-        match open_for_writing(fd.as_fd()) {
+        // Where the kernel cannot say, the processes' open files can, for what has just been emptied.
+        let writing = match open_for_writing(fd.as_fd()) {
+            None if emptied => crate::fsops::seen_writing(fd.as_fd()),
+            known => known,
+        };
+        match writing {
             Some(true) if emptied => {
                 Some("emptied, and another program still has it open to write")
             }

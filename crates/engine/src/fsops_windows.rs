@@ -1048,6 +1048,11 @@ pub fn open_for_writing(fd: BorrowedFd<'_>) -> Option<bool> {
     Some(false)
 }
 
+/// Windows answers `open_for_writing` itself, for every file: nothing more to ask.
+pub fn seen_writing(_: BorrowedFd<'_>) -> Option<bool> {
+    None
+}
+
 impl Dir {
     /// Open a root by its path. The last component must be a real directory; links above it are the
     /// user's own choice of where the root lives.

@@ -102,11 +102,12 @@ pub(crate) fn build() -> &'static str {
         let exe = Some(std::path::PathBuf::from("/proc/self/exe"));
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let exe = std::env::current_exe().ok();
+        // Not by the device number, which a restart may change (renumber.rs): that is no other build.
         let seen = exe.and_then(|p| std::fs::metadata(p).ok()).map(|m| {
             #[cfg(unix)]
             let more = {
                 use std::os::unix::fs::MetadataExt;
-                format!("{} {} {} {}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+                format!("{} {} {}", m.ino(), m.ctime(), m.ctime_nsec())
             };
             #[cfg(not(unix))]
             let more = format!("{:?}", m.created().ok());
