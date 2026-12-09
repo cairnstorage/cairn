@@ -1211,17 +1211,23 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
         // The folders marked since the last agreement, where nothing can have been missed: a watcher
         // still reading, every folder watched, not the reconcile, and not the first sync, which places
         // the watches. Otherwise the whole tree.
-        let scope = match (&watcher, agreed_at) {
-            (Some(w), Some(since)) if !reconcile && !walk_first => {
-                let counts = w.counts();
-                (!counts.stopped && counts.unwatched == 0 && !counts.limit_reached).then(|| {
-                    crate::scope::Source {
-                        marks: w.marks(),
-                        since,
-                    }
-                })
-            }
+        let watching = watcher.as_ref().filter(|w| {
+            let counts = w.counts();
+            !counts.stopped && counts.unwatched == 0 && !counts.limit_reached
+        });
+        let scope = match (watching, agreed_at) {
+            (Some(w), Some(since)) if !reconcile && !walk_first => Some(crate::scope::Source {
+                marks: w.marks(),
+                since,
+            }),
             _ => None,
+        };
+        // The rounds after one that walks the whole tree, as the reconcile's and the first sync's do,
+        // list what the watcher marked since that walk began, if it can be trusted, and what that walk
+        // and the rounds found: not the whole tree again.
+        let confirm = match watching {
+            Some(w) => crate::sync::Confirm::Watched(w.marks()),
+            None => crate::sync::Confirm::Unwatched,
         };
         status.waiting = None;
         // To the local API only, while it runs: writing the file twice a sync would be for nobody.
@@ -1234,6 +1240,7 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
                 changed_here,
                 full_every: Some(opts.full_sync),
                 scope,
+                confirm,
                 progress: Some(progress),
                 ..SyncOptions::default()
             },

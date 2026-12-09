@@ -65,9 +65,30 @@ pub struct SyncOptions {
     /// on the incremental path then lists those folders and what the round itself must see, and takes
     /// the rest from the ledger (scope.rs).
     pub scope: Option<crate::scope::Source>,
+    /// What the rounds after one on the ledger that listed the whole tree may narrow their scans by: they
+    /// confirm what the rounds before them did, which needs what moved since that walk began, not
+    /// another walk of the tree (`Confirm`).
+    pub confirm: Confirm,
     /// Where this sync counts what it does as it goes, for the daemon to show while it runs. Without
     /// one, the sync counts only for its report.
     pub progress: Option<std::sync::Arc<crate::progress::Progress>>,
+}
+
+/// How a round after one that walked the whole tree takes the rest of it from that walk. Either way it
+/// lists every folder that walk found anything in that the ledger did not account for, and what the
+/// rounds since wrote, the journal brought or a decision fell on (`incr::Word`); what that walk's scan
+/// skipped or left out in a folder the last round did not list is said as that walk found it; and a
+/// watcher's loss of track, or a walk with no watcher that saw the tree move under it, keeps the next
+/// round on the whole tree.
+#[derive(Clone, Debug, Default)]
+pub enum Confirm {
+    /// The daemon's watcher, with every folder watched: what it marked since that walk began is listed
+    /// too, so the agreement is the last round's own.
+    Watched(crate::scope::Shared),
+    /// Nothing watches the tree, as in a one-shot sync: what changed after that walk passed a folder
+    /// is the next sync's, and the agreement rests on that walk.
+    #[default]
+    Unwatched,
 }
 
 /// Times a round's scope is widened, to what its decisions reach, before it lists the whole tree.
@@ -1884,6 +1905,14 @@ fn sync_full(
     let mut widened = crate::scope::Folders::new();
     let mut scope_widenings = 0;
     let mut scope = opts.scope.clone();
+    // For `Confirm::Unwatched`: marks that nothing makes, from before any scan, so that they have lost
+    // track of nothing since a walk; and when the walk began that the rounds taking the rest of the tree
+    // from it rest on.
+    let unwatched: crate::scope::Shared = Default::default();
+    let mut unwatched_since: Option<std::time::Instant> = None;
+    // What the last walk of the whole tree, which the scoped rounds after it rest on, skipped and left
+    // out, as it said so.
+    let mut walked_said: Option<(Vec<Skip>, Vec<String>)> = None;
     let mut read_now = ReadThisRound::new();
     let finish = loop {
         report.rounds += 1;
@@ -2052,6 +2081,28 @@ fn sync_full(
                 .listed
                 .as_ref()
                 .map(|l| l.iter().map(|p| crate::scan::display_path(p)).collect());
+            // A walk of the whole tree: the rounds that confirm this one take the rest of the tree from
+            // it, unless the dry run ends here, or with no watcher the tree moved under it.
+            if let Some((t, found)) = r.walked.filter(|_| !opts.dry_run) {
+                let marks = match &opts.confirm {
+                    Confirm::Watched(marks) => Some(marks.clone()),
+                    Confirm::Unwatched if !unstable => Some(unwatched.clone()),
+                    Confirm::Unwatched => None,
+                };
+                unwatched_since = None;
+                walked_said = None;
+                scope = None;
+                if let Some(marks) = marks {
+                    if matches!(opts.confirm, Confirm::Unwatched) {
+                        unwatched_since = Some(t);
+                    }
+                    scope = Some(crate::scope::Source { marks, since: t });
+                    for (path, whole) in found {
+                        *widened.entry(path).or_insert(false) |= whole;
+                    }
+                    walked_said = Some((report.skips.clone(), report.excluded_here.clone()));
+                }
+            }
             thinking = std::time::Instant::now();
         } else {
             report.looked_in = None;
@@ -2561,7 +2612,11 @@ fn sync_full(
                 crate::incr::check_finalized(&root, o)?;
                 hit("sync.incr.finalize_confirmed");
             }
-            report.agreed_since = Some(scanned.started);
+            // A round that took the rest of the tree from a walk no watcher followed agrees as of that walk.
+            report.agreed_since = match (&report.looked_in, unwatched_since) {
+                (Some(_), Some(t)) => Some(t),
+                _ => Some(scanned.started),
+            };
             steady_round = report.rounds == 1 && !unstable && !recovered;
             break if unstable {
                 SyncOutcome::Partial
@@ -2685,6 +2740,25 @@ fn sync_full(
         }
     };
 
+    // The last round took the rest of the tree from a walk of all of it: what that walk skipped or left
+    // out where the round did not list is said as it found it, and the sync rests on a walk of the whole
+    // tree, as the daemon then carries nothing over from the sync before.
+    if let (Some(looked), Some((skips, excluded))) = (&report.looked_in, walked_said.take()) {
+        let looked: BTreeSet<&str> = looked.iter().map(String::as_str).collect();
+        let unlisted = |path: &str| !looked.contains(path.rsplit_once('/').map_or("", |(f, _)| f));
+        for s in skips {
+            if unlisted(&s.path) && !report.skips.contains(&s) {
+                retryable |= s.kind.retryable();
+                report.skips.push(s);
+            }
+        }
+        for path in excluded {
+            if unlisted(&path) && !report.excluded_here.contains(&path) {
+                report.excluded_here.push(path);
+            }
+        }
+        report.looked_in = None;
+    }
     report.outcome = match finish {
         SyncOutcome::Synced if retryable => SyncOutcome::Partial,
         other => other,
@@ -2801,6 +2875,41 @@ struct Ready {
     all: BTreeSet<ObjectId>,
     dirty: BTreeSet<ObjectId>,
     oracle: Option<crate::incr::FullRound>,
+    /// Where the round's scan listed the whole tree: when it began, and what a round that takes the rest
+    /// of the tree from it must list (`found_by`).
+    walked: Option<(std::time::Instant, crate::scope::Folders)>,
+}
+
+/// What a walk of the whole tree found that the ledger did not account for, by the folders it is in: each
+/// entry it kept whole, each it could not observe, each folder it could not list and the folder it is in,
+/// and each folder it found a leftover of a run that did not finish in. A round listing these, and what
+/// `incr::Word` names, sees again all that the walk saw otherwise than the last agreement.
+fn found_by(scanned: &ScanResult) -> crate::scope::Folders {
+    let mut out = crate::scope::Folders::new();
+    let mut folder = |path: &[Name]| {
+        out.entry(path.to_vec()).or_insert(false);
+    };
+    let entries = scanned
+        .nodes
+        .iter()
+        .flat_map(|n| n.paths.iter())
+        .chain(&scanned.unobserved)
+        .chain(&scanned.unlisted);
+    for path in entries {
+        if let Some((_, parent)) = path.split_last() {
+            folder(parent);
+        }
+    }
+    for path in &scanned.unlisted {
+        folder(path);
+    }
+    for (path, _) in &scanned.stale_temps {
+        folder(path);
+    }
+    for (path, _, _) in &scanned.rescued_temps {
+        folder(path);
+    }
+    out
 }
 
 fn owned(v: crate::selection::View<'_>) -> crate::selection::View<'static> {
@@ -3102,6 +3211,10 @@ fn incremental_head(
         scanned
     };
     hit("sync.scanned");
+    let walked = scanned
+        .listed
+        .is_none()
+        .then(|| (scanned.started, found_by(&scanned)));
     if let Some(path) = incr::inode_twice(&scanned) {
         return Ok(Err(Declined::Rebuild(format!(
             "the scan found {path} at an inode it had found elsewhere, as when something moves while it walks"
@@ -3699,6 +3812,7 @@ fn incremental_head(
             all,
             dirty,
             oracle,
+            walked,
         }));
     }
     Ok(Err(Declined::Whole(

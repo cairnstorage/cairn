@@ -193,15 +193,33 @@ fn one_edit_in_a_big_tree_lists_a_few_folders_not_the_tree() {
     drop(da);
     drop(db);
 
-    // The whole tree, for the record: a one-shot sync lists every folder.
+    // The whole tree, for the record: a one-shot sync, which no watcher tells where things changed, lists
+    // every folder. The round that confirms what it pushed takes the rest of the tree from that walk, and
+    // lists a few.
     let log2 = sb.path("a-steps-whole");
     a.write("d43/e/f7", "edited too");
     a.sync_env(&[("CAIRN_FP_LOG", log2.to_str().unwrap())])
         .expect_ok();
     let got = steps(&log2);
-    let whole = count(&got, "scan.dir") / count(&got, "scan.done").max(1);
-    eprintln!("a scan of the whole tree lists {whole} folders");
+    let second = (0..got.len())
+        .filter(|&i| got[i] == "sync.round")
+        .nth(1)
+        .unwrap_or(got.len());
+    let whole = count(&got[..second], "scan.dir");
+    let after = count(&got[second..], "scan.dir");
+    let rounds = count(&got, "sync.round");
+    eprintln!(
+        "a scan of the whole tree lists {whole} folders, the {} round(s) after it {after}",
+        rounds - 1
+    );
     assert!(whole >= 121, "{whole}");
+    assert!(rounds >= 2, "{got:?}");
+    assert!(
+        after <= 3 * (rounds - 1),
+        "{after} folders listed after the walk: {got:?}"
+    );
+    b.synced();
+    assert_eq!(b.read("d43/e/f7"), b"edited too");
 }
 
 /// A folder renamed, one made deep down, a file moved between folders, a hard link made in another
@@ -569,4 +587,190 @@ fn an_edit_as_a_scoped_round_walks_goes_with_the_next_sync() {
     std::fs::write(gate.join("go"), "").unwrap();
     wait_file(&db, &b.path("d0/e/f0"), b"wakes a scoped sync");
     wait_file(&db, &b.path("d3/e/f2"), b"edited as the scoped round began");
+}
+
+/// The steps of a sync's first round, and of its second up to the end of that round's scan: a round's
+/// walks, a rebuild's among them, come after its `sync.round`.
+fn first_two_rounds(got: &[String]) -> (&[String], &[String]) {
+    let rounds: Vec<usize> = (0..got.len()).filter(|&i| got[i] == "sync.round").collect();
+    let second = rounds[1];
+    let end = got[second..]
+        .iter()
+        .position(|s| s == "scan.done")
+        .map_or(got.len(), |i| second + i + 1);
+    (&got[rounds[0]..second], &got[second..end])
+}
+
+/// A one-shot sync of `d` in a thread of its own, paused at the `n`th `point`, and the gate it waits at,
+/// once it is there.
+fn paused_sync(
+    sb: &Sandbox,
+    d: &Device,
+    point: &str,
+    env: &[(&str, &str)],
+) -> (std::thread::JoinHandle<Run>, PathBuf) {
+    let gate = sb.path(&format!("gate-{:08x}", rand::random::<u32>()));
+    std::fs::create_dir(&gate).unwrap();
+    let mut env: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    env.push((
+        "CAIRN_FP_PAUSE".into(),
+        format!("{point}:{}", gate.display()),
+    ));
+    let d = d.clone();
+    let syncing = std::thread::spawn(move || {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        d.sync_env(&env)
+    });
+    let start = Instant::now();
+    while !gate.join("reached").exists() {
+        assert!(start.elapsed() < SOON, "never paused at {point}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    (syncing, gate)
+}
+
+/// The rounds after a walk of the whole tree, as the first sync of a daemon and its hourly reconcile
+/// make, list what the watcher marked since that walk began, not the whole tree again: an edit made in a
+/// folder nothing else touched, after the walk and before the round that confirms what it applied,
+/// goes up with that very sync, and the round lists a few folders.
+#[cfg(unix)]
+#[test]
+fn an_edit_after_a_walk_of_the_tree_goes_with_the_round_that_confirms_it() {
+    let (sb, _s, a, b) = pair("scope-after-walk");
+    tree(&a, &b, 4, 3);
+    b.write("d0/e/f0", "from b, applied by the walk");
+    b.synced();
+    let gate = sb.path("gate");
+    std::fs::create_dir(&gate).unwrap();
+    let log = sb.path("a-steps");
+    // The daemon's first sync walks the whole tree, applies b's edit and confirms it in a second round,
+    // paused at its start.
+    let spec = format!("sync.round#2:{}", gate.display());
+    let da = Daemon::start(
+        &a,
+        &["--reconcile-secs", DAY],
+        &[
+            ("CAIRN_FP_PAUSE", &spec),
+            ("CAIRN_FP_LOG", log.to_str().unwrap()),
+        ],
+    );
+    wait_for("the round after the walk", &da, || {
+        gate.join("reached").exists()
+    });
+    assert_eq!(a.read("d0/e/f0"), b"from b, applied by the walk");
+    a.write("d3/e/f2", "edited after the walk");
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(gate.join("go"), "").unwrap();
+    da.wait_rest();
+    let got = steps(&log);
+    let (walk, after) = first_two_rounds(&got);
+    assert!(count(walk, "scan.dir") >= 9, "{got:?}");
+    assert!(
+        count(after, "sync.scoped") == 1,
+        "the round after the walk had no scope: {got:?}"
+    );
+    assert!(
+        count(after, "scan.dir") <= 4,
+        "the round after the walk listed more than a few folders: {got:?}"
+    );
+    // Its own sync took it up: no other wakes it, as the event was read before that sync agreed.
+    let db = Daemon::start(&b, &["--reconcile-secs", DAY], &[]);
+    wait_file(&db, &b.path("d3/e/f2"), b"edited after the walk");
+}
+
+/// A one-shot sync has no watcher: the round that confirms what its walk of the whole tree applied lists
+/// what that walk found and what the rounds wrote, and takes the rest from the walk. So an edit and a new
+/// file made after the walk, in folders nothing else touched, are not this sync's, and the next sync's
+/// walk takes them up; nothing is lost.
+#[test]
+fn an_edit_after_a_one_shot_walk_goes_with_the_next_sync() {
+    let (sb, _s, a, b) = pair("scope-after-one-shot");
+    tree(&a, &b, 4, 3);
+    b.write("d0/e/f0", "from b, applied by the walk");
+    b.synced();
+    let log = sb.path("a-steps");
+    let (syncing, gate) = paused_sync(
+        &sb,
+        &a,
+        "sync.round#2",
+        &[("CAIRN_FP_LOG", log.to_str().unwrap())],
+    );
+    a.write("d3/e/f2", "edited after the walk");
+    a.write("d2/e/new", "made after the walk");
+    std::fs::write(gate.join("go"), "").unwrap();
+    syncing.join().unwrap().expect_ok();
+    let got = steps(&log);
+    let (_, after) = first_two_rounds(&got);
+    assert!(count(after, "sync.scoped") == 1, "{got:?}");
+    b.synced();
+    assert_eq!(
+        b.read("d3/e/f2"),
+        b"3 2",
+        "the round after the walk listed d3/e"
+    );
+    assert!(
+        !b.exists("d2/e/new"),
+        "the round after the walk listed d2/e"
+    );
+    a.synced();
+    b.synced();
+    assert_eq!(b.read("d3/e/f2"), b"edited after the walk");
+    assert_eq!(b.read("d2/e/new"), b"made after the walk");
+}
+
+/// What a one-shot sync's walk skipped, in a folder the round after it does not list, is still said by
+/// that sync: a FIFO, which is no entry of the tree.
+#[cfg(unix)]
+#[test]
+fn what_the_walk_skipped_is_said_after_a_round_that_did_not_list_it() {
+    let (_sb, _s, a, b) = pair("scope-after-walk-skips");
+    tree(&a, &b, 4, 3);
+    let fifo = a.path("d2/e/fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    a.sync().expect_ok();
+    b.write("d0/e/f0", "from b, applied by the walk");
+    b.synced();
+    let run = a.sync().expect_ok();
+    assert!(run.text().contains("d2/e/fifo"), "{}", run.text());
+}
+
+/// With no watcher, a walk that saw the tree move under it does not vouch for the rest of the tree: the
+/// round after it lists the whole tree again, so a file moved while the walk went is moved on the server
+/// by that sync, never taken for still where the walk had seen it.
+#[test]
+fn a_walk_the_tree_moved_under_is_not_taken_for_the_rest_of_it() {
+    let (sb, _s, a, b) = pair("scope-after-unstable-walk");
+    tree(&a, &b, 4, 3);
+    b.write("d0/e/f0", "from b, applied by the walk");
+    b.synced();
+    let log = sb.path("a-steps");
+    let (syncing, gate) = paused_sync(
+        &sb,
+        &a,
+        "scan.done#1",
+        &[
+            ("CAIRN_FP_TUNE", "sync.scan_attempts=1"),
+            ("CAIRN_FP_LOG", log.to_str().unwrap()),
+        ],
+    );
+    std::fs::rename(a.path("d1/e/f1"), a.path("d2/e/moved")).unwrap();
+    std::fs::write(gate.join("go"), "").unwrap();
+    syncing.join().unwrap().expect_ok();
+    b.synced();
+    assert!(!b.exists("d1/e/f1"), "the move was not this sync's");
+    assert_eq!(b.read("d2/e/moved"), b"1 1");
+    // The round after it walked the whole tree, unless the walk paused was a rebuild's
+    // (`CAIRN_FP_LEDGER_REBUILD=1`), after which the round's own walk saw the move.
+    let got = steps(&log);
+    let (walk, after) = first_two_rounds(&got);
+    if !walk.iter().any(|s| s == "sync.incr.rebuilt") {
+        assert!(count(after, "scan.dir") >= 9, "{got:?}");
+    }
 }

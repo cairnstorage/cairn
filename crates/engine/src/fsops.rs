@@ -980,10 +980,50 @@ impl Dir {
 
     /// The directory at this path below, as `open_path(path)?.stat_self()` finds it, through no
     /// symlink on the way: on Linux in one `openat2`, refusing any symlink and anything above this
-    /// directory, where the walk from here costs an open and a close a level.
+    /// directory, and on macOS in one `fstatat` refusing any symlink in the path (no name is `..`, so
+    /// nothing above), where the walk from here costs an open and a close a level. A path too long for
+    /// one call is walked.
     pub fn stat_dir_at(&self, path: &[Name]) -> io::Result<Stat> {
         if path.is_empty() {
             return self.stat_self();
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        let joined = {
+            let mut joined = Vec::with_capacity(path.iter().map(|n| n.as_bytes().len() + 1).sum());
+            for (i, name) in path.iter().enumerate() {
+                if i > 0 {
+                    joined.push(b'/');
+                }
+                joined.extend_from_slice(name.as_bytes());
+            }
+            joined
+        };
+        #[cfg(target_vendor = "apple")]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            /// `AT_SYMLINK_NOFOLLOW_ANY` (sys/fcntl.h, macOS 11 and later): no symlink anywhere in the
+            /// path, the last name included.
+            const NOFOLLOW_ANY: u32 = 0x0800;
+            /// The system does not know the flag: the walk from here.
+            static REFUSED: AtomicBool = AtomicBool::new(false);
+            if !REFUSED.load(Ordering::Relaxed) {
+                match fs::statat(
+                    &self.0,
+                    OsStr::from_bytes(&joined),
+                    AtFlags::from_bits_retain(NOFOLLOW_ANY),
+                ) {
+                    Ok(st) => {
+                        let st = from_stat(st);
+                        if st.file_type != fs::FileType::Directory {
+                            return Err(Errno::NOTDIR.into());
+                        }
+                        return Ok(st);
+                    }
+                    Err(Errno::INVAL) => REFUSED.store(true, Ordering::Relaxed),
+                    Err(Errno::NAMETOOLONG) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -991,14 +1031,6 @@ impl Dir {
             /// The kernel, or a filter in front of it, does not take `openat2`: the walk from here.
             static REFUSED: AtomicBool = AtomicBool::new(false);
             if !REFUSED.load(Ordering::Relaxed) {
-                let mut joined =
-                    Vec::with_capacity(path.iter().map(|n| n.as_bytes().len() + 1).sum());
-                for (i, name) in path.iter().enumerate() {
-                    if i > 0 {
-                        joined.push(b'/');
-                    }
-                    joined.extend_from_slice(name.as_bytes());
-                }
                 match fs::openat2(
                     &self.0,
                     OsStr::from_bytes(&joined),
@@ -1019,6 +1051,7 @@ impl Dir {
                     Err(Errno::NOSYS | Errno::PERM | Errno::INVAL | Errno::TOOBIG) => {
                         REFUSED.store(true, Ordering::Relaxed);
                     }
+                    Err(Errno::NAMETOOLONG) => {}
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -1438,6 +1471,52 @@ pub fn write_all_at(fd: BorrowedFd<'_>, mut buf: &[u8], mut offset: u64) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder below found in one call as the walk to it finds it; through a symlink anywhere on the way,
+    /// the last name too, or at a file, nothing; a path too long for one call, walked.
+    #[test]
+    fn a_folder_below_is_stated_through_no_symlink() {
+        let top = std::env::temp_dir().join(format!("cairn-statat-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(top.join("a/b/c")).unwrap();
+        std::fs::write(top.join("a/b/f"), b"x").unwrap();
+        std::os::unix::fs::symlink("a", top.join("l")).unwrap();
+        std::os::unix::fs::symlink("c", top.join("a/b/m")).unwrap();
+        let root = Dir::open_root(&top).unwrap();
+        let names = |p: &str| -> Vec<Name> {
+            p.split('/')
+                .map(|n| Name::new(n.as_bytes()).unwrap())
+                .collect()
+        };
+        let walked = root
+            .open_path(names("a/b/c").iter())
+            .unwrap()
+            .stat_self()
+            .unwrap();
+        let once = root.stat_dir_at(&names("a/b/c")).unwrap();
+        assert_eq!((once.dev, once.ino), (walked.dev, walked.ino));
+        assert_eq!((once.mtime, once.ctime), (walked.mtime, walked.ctime));
+        for bad in ["l/b/c", "a/b/m", "a/b/f", "a/b/none"] {
+            assert!(root.stat_dir_at(&names(bad)).is_err(), "{bad}");
+        }
+        // Past PATH_MAX on Linux (4,096) and macOS (1,024).
+        let long = "d".repeat(200);
+        let mut at = root.dup().unwrap();
+        let mut deep = Vec::new();
+        for _ in 0..24 {
+            at = at.ensure_dir(long.as_bytes(), 0o755).unwrap();
+            deep.push(Name::new(long.as_bytes()).unwrap());
+        }
+        let want = at.stat_self().unwrap();
+        let got = root.stat_dir_at(&deep).unwrap();
+        assert_eq!((got.dev, got.ino), (want.dev, want.ino));
+        drop(at);
+        std::fs::remove_dir_all(&top).unwrap_or_else(|_| {
+            let _ = std::process::Command::new("rm")
+                .arg("-rf")
+                .arg(&top)
+                .status();
+        });
+    }
 
     #[test]
     fn a_file_open_for_writing_says_so() {

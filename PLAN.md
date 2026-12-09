@@ -193,7 +193,12 @@ disk and what the journal says, so a crash only means the next run finds some of
 wrote here is confirmed by a fresh scan in one more, which reads no new commits: so a sync agrees as of the
 sequence it applied, a device whose rounds take longer than another device takes to commit still comes to agree,
 and what came after is the next sync's. What a person changes here once that round's scan has begun is no part
-of the agreement, and the next scan finds it. What was
+of the agreement, and the next scan finds it. After a round on the ledger that walked the whole tree, the rounds
+confirming it list what that walk found otherwise than the ledger, could not observe or list, and what the
+rounds wrote, the journal or a decision names, and take the rest from the walk, saying what it skipped there as
+it found it: with the daemon's watcher, the folders marked since the walk began too, and the agreement is the
+last round's; with none, as in a one-shot sync, it rests on the walk, and a walk that saw the tree move under it
+is no ground for the next round, which walks the whole tree again. What was
 on its way is noted before the first step, in one transaction however much it is, and claims nothing: the
 next scan compares it with the disk, field by field and name by name, and what got there counts as shared
 with the server. New content arrived whole, and what its fields should read is asked of the filesystem, on a
@@ -325,7 +330,8 @@ goes again listing those too, up to four times, then lists the whole tree. Whate
 may have missed, an overflowed queue, dropped events, FSEvents' must-scan, a root moved, a rules file saved, a
 watch that died with its folder still there, is a loss of track: no narrowing stands on anything before it, and
 the next sync lists the whole tree. So does every sync while a folder is not watched or the watcher has stopped,
-the daemon's first, the reconcile, and the check. A lost event the kernel says nothing of, as for a write
+the daemon's first, the reconcile, and the check, in its first round: the rounds that confirm it list what that
+walk found and what the watcher marked since it began, the check's alone the whole tree again. A lost event the kernel says nothing of, as for a write
 through a mapping, delays a change and cannot lose one: the reconcile, a sync an hour whatever wakes it, scans
 the whole tree, and a sync a day checks the ledger the syncs that carry a change rest on against the state and
 takes up whatever it vouched for wrongly, so whatever both miss, and whatever a ledger gone wrong would have
