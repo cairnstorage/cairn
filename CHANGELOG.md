@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.41 2026-12-09
+
+**Fixed:**
+
+- A sync whose first round walks the whole tree no longer walks it again to confirm what it applied or sent.
+  The round that confirms it lists only the folders where that walk found something the last agreement did not
+  account for, what the sync itself wrote and what the server's journal names, and, in the daemon, the folders
+  its watcher saw change since the walk began; the rest it takes from the walk. The daemon's hourly reconcile
+  and first sync, and every one-shot `cairn sync`, walked the tree twice whenever they changed anything: on a
+  hard disk with a million entries a reconcile took 17 to 50 minutes of every hour, half of it the second walk. A one-shot sync, which no watcher follows, agrees
+  as of its walk, and what changed after the walk passed a folder is the next sync's; a walk that saw the tree
+  move under it is still followed by another walk of all of it. What the walk skipped is still said.
+- On a Mac the check at the end of a scan that its folders did not change stats each folder in one call, as on
+  Linux, rather than opening every folder above it in turn; and on both, a folder whose path is too long for one
+  call is reached by the walk, where on Linux it read as changed, so a scan of a tree holding one never settled.
+
 ## 0.1.40 2026-12-09
 
 **Fixed:**
