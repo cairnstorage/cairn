@@ -8,7 +8,8 @@
 //! 1. each file is downloaded beside what it replaces, into `.cairn-update`, and its size and SHA-256
 //!    checked against the signed release, so a cut, a full disk or a changed file installs nothing;
 //! 2. on macOS the new bundle's own signature is checked, and must be by the team of the one it replaces,
-//!    as the permissions macOS keeps go by that team;
+//!    as the permissions macOS keeps go by that team; on Windows, where the one it replaces is validly
+//!    signed by Authenticode, the new one must be too, by the same publisher;
 //! 3. the new program runs once, `--version`, and must say the release's version;
 //! 4. it is put in place by renaming, never by writing over the old, which on macOS kills a signed
 //!    program and on Windows cannot be done to a running one: on Unix one rename, a bundle swapped whole,
@@ -1082,9 +1083,193 @@ fn check_signature(new: &Path, current: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+/// On Windows: the new program is signed as [`same_publisher`] asks of it, by Authenticode, which is
+/// what SmartScreen and antivirus go by there. Permissions do not: Windows keeps them by path.
+#[cfg(windows)]
+fn check_signature(new: &Path, current: &Path) -> Result<()> {
+    let installed = authenticode(current)
+        .with_context(|| format!("read the signature of {}", current.display()))?;
+    let got =
+        authenticode(new).with_context(|| format!("read the signature of {}", new.display()))?;
+    same_publisher(new, &got, &installed)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn check_signature(_: &Path, _: &Path) -> Result<()> {
     Ok(())
+}
+
+/// A program's Authenticode signature, as Windows judges it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(any(windows, test))]
+enum Authenticode {
+    /// It holds, and chains to a root this machine trusts: by this publisher.
+    Valid(Publisher),
+    /// There is none.
+    Unsigned,
+    /// There is one, and it does not hold, for this reason.
+    Invalid(String),
+}
+
+/// Who signed: the subject of the signing certificate, by its common name, which Windows shows as the
+/// publisher, and its organization. Not by the certificate's thumbprint, nor its whole subject: a renewal
+/// brings a new key, and can bring another address or registration line with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(any(windows, test))]
+struct Publisher {
+    name: String,
+    organization: String,
+}
+
+#[cfg(any(windows, test))]
+impl std::fmt::Display for Publisher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.organization.is_empty() || self.organization == self.name {
+            write!(f, "{}", self.name)
+        } else {
+            write!(f, "{} ({})", self.name, self.organization)
+        }
+    }
+}
+
+/// Whether `new`, signed as `got`, may take the place of a program signed as `installed`: where that one
+/// is validly signed, only by a valid signature of the same publisher. One that is not, as a build from
+/// source, asks nothing of what replaces it: the release's own signature is the check, as on Linux.
+#[cfg(any(windows, test))]
+fn same_publisher(new: &Path, got: &Authenticode, installed: &Authenticode) -> Result<()> {
+    let Authenticode::Valid(have) = installed else {
+        return Ok(());
+    };
+    match got {
+        Authenticode::Valid(by) if by == have => Ok(()),
+        Authenticode::Valid(by) => bail!(
+            "the new {} is signed by {by}, and the one installed by {have}",
+            new.display()
+        ),
+        Authenticode::Unsigned => bail!(
+            "the new {} is not signed, and the one installed is signed by {have}",
+            new.display()
+        ),
+        Authenticode::Invalid(why) => bail!(
+            "the new {} is not validly signed: {why}; the one installed is signed by {have}",
+            new.display()
+        ),
+    }
+}
+
+/// The Authenticode signature this file carries, by `WinVerifyTrust` as Explorer and
+/// `Get-AuthenticodeSignature` check it, without asking whether a certificate was revoked: a signature
+/// in the file itself, which a program of this project's release has, not one in a catalog of Windows'.
+#[cfg(windows)]
+fn authenticode(path: &Path) -> Result<Authenticode> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN,
+    };
+    use windows_sys::Win32::Security::WinTrust::{
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut file = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: wide.as_ptr(),
+        ..Default::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: `data` and what it points to, `file` and `wide`, outlive both calls; the state the first
+    // call opens is read before the second closes it.
+    let code = unsafe {
+        WinVerifyTrust(
+            std::ptr::null_mut(),
+            &mut action,
+            (&mut data as *mut WINTRUST_DATA).cast(),
+        )
+    };
+    let result = match code {
+        0 => unsafe { signer_of(data.hWVTStateData) },
+        TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN => {
+            Ok(Authenticode::Unsigned)
+        }
+        e => {
+            let text = std::io::Error::from_raw_os_error(e).to_string();
+            let text = text.split(" (os error").next().unwrap_or("").trim();
+            Ok(Authenticode::Invalid(format!(
+                "{text} (0x{:08X})",
+                e as u32
+            )))
+        }
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        WinVerifyTrust(
+            std::ptr::null_mut(),
+            &mut action,
+            (&mut data as *mut WINTRUST_DATA).cast(),
+        )
+    };
+    result
+}
+
+/// The publisher of the signature `WinVerifyTrust` found valid, from the state it kept.
+///
+/// # Safety
+///
+/// `state` is that call's `hWVTStateData`, not closed yet.
+#[cfg(windows)]
+unsafe fn signer_of(state: windows_sys::Win32::Foundation::HANDLE) -> Result<Authenticode> {
+    use windows_sys::Win32::Security::Cryptography::{
+        szOID_COMMON_NAME, szOID_ORGANIZATION_NAME, CertGetNameStringW, CERT_CONTEXT,
+        CERT_NAME_ATTR_TYPE, CERT_NAME_RDN_TYPE, CERT_X500_NAME_STR,
+    };
+    use windows_sys::Win32::Security::WinTrust::{
+        WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
+    };
+    let name = |cert: *const CERT_CONTEXT, kind: u32, para: *const std::ffi::c_void| {
+        let n = CertGetNameStringW(cert, kind, 0, para, std::ptr::null_mut(), 0);
+        if n <= 1 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; n as usize];
+        let n = CertGetNameStringW(cert, kind, 0, para, buf.as_mut_ptr(), n);
+        String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)])
+    };
+    let data = WTHelperProvDataFromStateData(state);
+    let signer = if data.is_null() {
+        std::ptr::null_mut()
+    } else {
+        WTHelperGetProvSignerFromChain(data, 0, 0, 0)
+    };
+    if signer.is_null() || (*signer).csCertChain == 0 || (*signer).pasCertChain.is_null() {
+        bail!("Windows found the signature valid and named no certificate it was made with");
+    }
+    let cert = (*(*signer).pasCertChain).pCert;
+    if cert.is_null() {
+        bail!("Windows found the signature valid and named no certificate it was made with");
+    }
+    let attribute = |oid: windows_sys::core::PCSTR| name(cert, CERT_NAME_ATTR_TYPE, oid.cast());
+    let mut publisher = Publisher {
+        name: attribute(szOID_COMMON_NAME),
+        organization: attribute(szOID_ORGANIZATION_NAME),
+    };
+    if publisher.name.is_empty() && publisher.organization.is_empty() {
+        let x500 = CERT_X500_NAME_STR;
+        publisher.name = name(cert, CERT_NAME_RDN_TYPE, (&x500 as *const u32).cast());
+    }
+    if publisher.name.is_empty() {
+        bail!("the certificate the signature was made with names nobody");
+    }
+    Ok(Authenticode::Valid(publisher))
 }
 
 /// Tell Launch Services about the bundle now at this path, as Finder would on a copy.
@@ -1549,5 +1734,129 @@ mod tests {
         // Signed without the prefix: a signature made for something else.
         let bare = signed(&release, pair.sign(release.as_bytes()).as_ref());
         assert!(verify(&bare, &[key]).is_err());
+    }
+
+    fn by(name: &str, organization: &str) -> Authenticode {
+        Authenticode::Valid(Publisher {
+            name: name.into(),
+            organization: organization.into(),
+        })
+    }
+
+    /// A program validly signed is replaced only by one validly signed by the same publisher, whatever
+    /// key that one's certificate has; one not signed, or not validly, by anything the release holds.
+    #[test]
+    fn a_signed_program_is_replaced_only_by_its_publishers() {
+        let new = Path::new("cairn-new.exe");
+        let ours = by("Some Publisher", "Some Publisher");
+        let broken = Authenticode::Invalid("did not verify (0x80096010)".into());
+        let refused = |got: &Authenticode, installed: &Authenticode| {
+            format!("{:#}", same_publisher(new, got, installed).unwrap_err())
+        };
+        // The same subject, renewed: a new key, the same names.
+        same_publisher(new, &ours, &ours).unwrap();
+        let e = refused(&by("Other", "Other Ltd"), &ours);
+        assert!(
+            e.contains("signed by Other (Other Ltd), and the one installed by Some Publisher"),
+            "{e}"
+        );
+        // The name Windows shows alone is not enough: the organization is the publisher's too.
+        let e = refused(&by("Some Publisher", "Someone Else"), &ours);
+        assert!(e.contains("Some Publisher (Someone Else)"), "{e}");
+        let e = refused(&Authenticode::Unsigned, &ours);
+        assert!(
+            e.contains("is not signed, and the one installed is signed by Some Publisher"),
+            "{e}"
+        );
+        let e = refused(&broken, &ours);
+        assert!(e.contains("is not validly signed: did not verify"), "{e}");
+        // A build of one's own replaced, or one whose signature this machine cannot vouch for.
+        for installed in [Authenticode::Unsigned, broken.clone()] {
+            for got in [&ours, &Authenticode::Unsigned, &broken] {
+                same_publisher(new, got, &installed).unwrap();
+            }
+        }
+    }
+
+    /// What `WinVerifyTrust` says of a program, as `Get-AuthenticodeSignature` says it: none on what
+    /// Cargo built, and of each program here signed in its file, the same publisher, and a signature that
+    /// no longer holds once a byte of its code is changed.
+    #[cfg(windows)]
+    #[test]
+    fn authenticode_is_read_as_windows_reads_it() {
+        let dir = std::env::temp_dir().join(format!("cairn-sig-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(authenticode(&me).unwrap(), Authenticode::Unsigned);
+        let text = dir.join("text.exe");
+        std::fs::write(&text, "not a program").unwrap();
+        assert_eq!(authenticode(&text).unwrap(), Authenticode::Unsigned);
+        let mut signed: Vec<PathBuf> = std::env::var_os("CAIRN_SIGNED_EXE")
+            .map(|v| std::env::split_paths(&v).collect())
+            .unwrap_or_default();
+        for (var, rest) in [
+            (
+                "ProgramFiles(x86)",
+                r"Microsoft\Edge\Application\msedge.exe",
+            ),
+            ("ProgramFiles", r"Git\cmd\git.exe"),
+        ] {
+            if let Some(base) = std::env::var_os(var) {
+                signed.push(PathBuf::from(base).join(rest));
+            }
+        }
+        signed.retain(|p| p.is_file());
+        if signed.is_empty() {
+            std::fs::remove_dir_all(&dir).unwrap();
+            crate::skip(
+                "no program signed in its own file here, as Edge's or Git's, nor CAIRN_SIGNED_EXE",
+            );
+            return;
+        }
+        for path in &signed {
+            let Authenticode::Valid(got) = authenticode(path).unwrap() else {
+                panic!("{} reads as not validly signed", path.display());
+            };
+            let out = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg("$s = Get-AuthenticodeSignature -LiteralPath $env:CAIRN_SIG_PATH; \"$($s.Status)\"; $s.SignerCertificate.Subject")
+                .env("CAIRN_SIG_PATH", path)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            let mut lines = said.lines();
+            assert_eq!(lines.next(), Some("Valid"), "{}: {said}", path.display());
+            let subject = lines.next().unwrap_or("");
+            assert!(
+                subject.starts_with(&format!("CN={}, ", got.name))
+                    && subject.contains(&format!(" O={}", got.organization)),
+                "{} read as {got:?}, and Windows says {subject}",
+                path.display()
+            );
+            let mut bytes = std::fs::read(path).unwrap();
+            let at = in_its_code(&bytes);
+            bytes[at] ^= 0x5a;
+            let changed = dir.join("changed.exe");
+            std::fs::write(&changed, &bytes).unwrap();
+            assert!(
+                matches!(authenticode(&changed).unwrap(), Authenticode::Invalid(_)),
+                "{} changed at {at} still reads as signed",
+                path.display()
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An offset in the middle of the first section of a PE file, which its signature covers.
+    #[cfg(windows)]
+    fn in_its_code(pe: &[u8]) -> usize {
+        let u16_at = |at: usize| u16::from_le_bytes([pe[at], pe[at + 1]]) as usize;
+        let u32_at = |at: usize| u32::from_le_bytes(pe[at..at + 4].try_into().unwrap()) as usize;
+        let header = u32_at(0x3c);
+        assert_eq!(&pe[header..header + 4], b"PE\0\0");
+        let sections = header + 24 + u16_at(header + 20);
+        let (size, start) = (u32_at(sections + 16), u32_at(sections + 20));
+        assert!(size > 0 && start + size <= pe.len());
+        start + size / 2
     }
 }

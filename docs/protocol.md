@@ -585,7 +585,9 @@ folder, or `Cairn Tray.app` beside the bundle `cairn` is in on macOS):
 
 1. download into `.cairn-update` beside it, checking the size and SHA-256 the release gives;
 2. for a bundle, unpack it, and on macOS check its signature, which must be by the team of the installed bundle
-   when that one has a team;
+   when that one has a team; on Windows, where the installed program's Authenticode signature holds, the new
+   one's must hold too and be by the same publisher, the common name and organization of the certificate's
+   subject, not its key, which a renewal changes;
 3. run the new program with `--version` which must say the release's version;
 4. keep the installed one as `<program>-previous` in `.cairn-update` and put the new one in its place by
    renaming: on Linux and macOS one rename over it, or a bundle swapped whole `RENAME_SWAP` on Windows the

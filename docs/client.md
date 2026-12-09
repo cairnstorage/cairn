@@ -56,7 +56,8 @@ cairn update rollback            # back to the version before, which is then not
 
 The tray's Settings tab has the same choice and a Check for updates button, which says what it found, installed
 or could not do. It installs only what the release's own key signed: every file's size and SHA-256 are in a signed
-`update.json`, and on macOS the new bundle must also be signed by the team of the one it replaces. A kill or a full
+`update.json`, and on macOS the new bundle must also be signed by the team of the one it replaces, on Windows
+the new program by the Authenticode publisher of the one it replaces, where that one is signed. A kill or a full
 disk at any step leaves the old program or the new one in place, whole; the one before is kept beside it in
 `.cairn-update`, and a version on which a daemon keeps dying before it gets through a sync is taken back by itself.
 A release on a newer protocol waits until the server speaks it, so upgrade the server first: it never updates

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+**Added:**
+
+- On Windows an update checks the new program's Authenticode signature: where the program it replaces is
+  validly signed, the new one must be too, by the same publisher, the name and organization in the signing
+  certificate's subject, so a renewed certificate with a new key still passes. One not signed, or changed after
+  it was signed, is refused and the installed program stays. Until now only the release's own signature and
+  each file's SHA-256 were checked there; on macOS the bundle's team already was. A program built from source
+  and not signed asks nothing of what replaces it.
+
 ## 0.1.41 2026-12-09
 
 **Fixed:**

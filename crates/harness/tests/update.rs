@@ -516,6 +516,71 @@ fn a_program_whose_signature_does_not_hold_is_not_installed() {
     }
 }
 
+/// On Windows a program validly signed by Authenticode is replaced only by one signed too, validly, by the
+/// same publisher: one not signed, or changed after it was signed, is refused, and what is installed stays.
+/// The tray plays the signed program, as the one that runs the update must be cairn: a copy of a program
+/// signed in its own file that its `--version` does no harm to, `CAIRN_SIGNED_EXE` or Git's.
+#[cfg(windows)]
+#[test]
+fn a_program_not_signed_by_the_installed_ones_publisher_is_not_installed() {
+    let mut candidates: Vec<PathBuf> = std::env::var_os("CAIRN_SIGNED_EXE")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    if let Some(programs) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(programs).join(r"Git\cmd\git.exe"));
+    }
+    let Some(signed) = candidates.into_iter().find(|p| p.is_file()) else {
+        skip("no program signed in its own file here, as Git's, nor CAIRN_SIGNED_EXE");
+        return;
+    };
+    let lab = Lab::new("update-authenticode");
+    let tray = lab.bin.join("cairn-tray.exe");
+    let installed = std::fs::read(&signed).unwrap();
+    write_exe(&tray, &installed);
+    let mut changed = installed.clone();
+    changed[in_its_code(&installed)] ^= 0x5a;
+    for (what, bytes, why) in [
+        (
+            "not signed",
+            program_bytes(false),
+            "is not signed, and the one installed is signed by",
+        ),
+        ("changed after signing", changed, "is not validly signed"),
+        // Let through by its signature, and refused only by what it says it is.
+        ("by the same publisher", installed.clone(), "--version said"),
+    ] {
+        // Above whatever the tray says it is; and only the tray, so cairn stays as it is.
+        lab.publish(
+            "999.0.0",
+            cairn_protocol::PROTOCOL_VERSION,
+            &[("cairn-tray", "cairn-tray-new", bytes)],
+        );
+        let r = lab.update_now(&[]);
+        assert!(!r.ok(), "{what}: installed: {}", r.text());
+        assert!(r.stderr.contains(why), "{what}: not {why:?}: {}", r.text());
+        assert_eq!(std::fs::read(&tray).unwrap(), installed, "{what}");
+        assert!(
+            !lab.staging().join(exe("cairn-tray-previous")).exists(),
+            "{what}"
+        );
+        assert_eq!(lab.installed(), program_bytes(false), "{what}");
+        lab.runs();
+    }
+}
+
+/// An offset in the middle of the first section of a PE file, which its signature covers.
+#[cfg(windows)]
+fn in_its_code(pe: &[u8]) -> usize {
+    let u16_at = |at: usize| u16::from_le_bytes([pe[at], pe[at + 1]]) as usize;
+    let u32_at = |at: usize| u32::from_le_bytes(pe[at..at + 4].try_into().unwrap()) as usize;
+    let header = u32_at(0x3c);
+    assert_eq!(&pe[header..header + 4], b"PE\0\0");
+    let sections = header + 24 + u16_at(header + 20);
+    let (size, start) = (u32_at(sections + 16), u32_at(sections + 20));
+    assert!(size > 0 && start + size <= pe.len());
+    start + size / 2
+}
+
 #[test]
 fn a_full_disk_while_downloading_installs_nothing() {
     let lab = Lab::new("update-disk-full");
