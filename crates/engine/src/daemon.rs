@@ -52,6 +52,9 @@ const MIN_GAP: Duration = Duration::from_secs(1);
 const MAX_GAP: Duration = Duration::from_secs(30);
 /// A wait shorter than this is not worth writing the status for.
 const SHOW_WAIT: Duration = Duration::from_secs(2);
+/// How often a locked Mac is asked whether it is unlocked yet, while a file only that lets be read
+/// waits: a call to its keybag, where a try on the backoff would be a sync.
+const UNLOCK_ASKED: Duration = Duration::from_secs(5);
 /// With directories out of the watcher's reach, the safety net does more of the work.
 const DEGRADED_RECONCILE: Duration = Duration::from_secs(300);
 /// Below any reverse proxy's usual read timeout (nginx: 60 seconds).
@@ -691,6 +694,9 @@ struct Schedule {
     /// When the gap after the last sync ends.
     gap_until: Instant,
     backoff: Duration,
+    /// What the retry comes back for is only what this Mac's lock keeps from every program: at
+    /// `retry_at` the keybag is asked, and a sync starts only once the Mac is unlocked.
+    for_unlock: bool,
     /// When the scan began that the last sync's agreement rests on: a change before it, that sync saw,
     /// its own writes included, so an event from then wakes nothing.
     covered: Option<Instant>,
@@ -769,6 +775,24 @@ impl Schedule {
     fn settling(&mut self, retry: Duration) {
         self.failed(retry);
         self.holding = false;
+    }
+
+    /// Only what this Mac's lock keeps from every program stood in the way: come back when it is
+    /// unlocked, asking it every `asked`, holding nothing back.
+    fn until_unlocked(&mut self, asked: Duration) {
+        self.retry_at = Some(Instant::now() + asked);
+        self.holding = false;
+        self.for_unlock = true;
+    }
+
+    /// Whether the retry, waiting for the unlock, is all that is due now: no change here or on the
+    /// server, nor the reconcile.
+    fn only_unlock_due(&self, now: Instant) -> bool {
+        self.for_unlock
+            && self.first_event.is_none()
+            && !self.remote
+            && now < self.reconcile_at
+            && self.retry_at.is_some_and(|r| r <= now)
     }
 }
 
@@ -1019,6 +1043,7 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
         holding: false,
         gap_until: now,
         backoff: Duration::ZERO,
+        for_unlock: false,
         covered: None,
     };
     let mut status = Status {
@@ -1193,6 +1218,13 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
             }
         }
 
+        // A file this Mac's lock keeps is all there is to come back for: the keybag is asked, which
+        // costs nothing, and the sync waits for the unlock.
+        if schedule.only_unlock_due(Instant::now()) && crate::refusal::mac_locked() {
+            schedule.retry_at =
+                Some(Instant::now() + tuned("daemon.unlock_asked_ms", UNLOCK_ASKED));
+            continue;
+        }
         let started = Instant::now();
         let reconcile = started >= schedule.reconcile_at;
         // A change here the watcher saw: the sync is to go the whole way, without first looking for
@@ -1202,6 +1234,7 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
         schedule.last_event = None;
         schedule.remote = false;
         schedule.retry_at = None;
+        schedule.for_unlock = false;
         // Watches first, so that anything the sync does not see is an event of its own.
         if let Some(w) = &watcher {
             if reconcile || walk_first {
@@ -1331,9 +1364,20 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
                                 && !s.kind.in_motion()
                                 && !matches!(
                                     s.kind,
-                                    SkipKind::PermissionDenied | SkipKind::ReadError
+                                    SkipKind::PermissionDenied
+                                        | SkipKind::ReadError
+                                        | SkipKind::MacLocked
                                 )
                         });
+                        // A file of data protection class A this Mac's lock keeps from every program,
+                        // and nothing else to come back for: read once the Mac is unlocked, not tried
+                        // again and again while it is not.
+                        let locked = report.skips.iter().any(|s| s.kind == SkipKind::MacLocked)
+                            && report
+                                .skips
+                                .iter()
+                                .all(|s| !s.kind.retryable() || s.kind == SkipKind::MacLocked)
+                            && crate::refusal::mac_locked();
                         // In a folder it may only read, what only a commit would settle waits for a
                         // change here or on the server: another try now would find the same.
                         let waits =
@@ -1342,6 +1386,8 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
                             schedule.failed(opts.retry);
                         } else if waits {
                             schedule.backoff = Duration::ZERO;
+                        } else if locked {
+                            schedule.until_unlocked(tuned("daemon.unlock_asked_ms", UNLOCK_ASKED));
                         } else {
                             schedule.settling(opts.retry);
                         }

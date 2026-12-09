@@ -1398,6 +1398,81 @@ fn a_refused_file_stays_in_the_status_through_a_restart_and_clears_by_itself() {
     assert_eq!(a.read("read-me"), b"v2 on a");
 }
 
+/// A file a locked Mac keeps from every program, as macOS does one of data protection class A: said for
+/// what it is, held as it was while the rest syncs, not tried again on the backoff while the Mac is
+/// locked, and read as soon as it is unlocked, the keybag asked, with nothing else to wake the daemon.
+/// Unix only: EPERM is how macOS refuses it.
+#[cfg(unix)]
+#[test]
+fn a_file_a_locked_mac_keeps_waits_for_the_unlock_not_the_backoff() {
+    let (sb, _s, a, b) = pair("d-locked-mac");
+    a.write("photo.jpeg", "v1");
+    a.write("keep", "k");
+    a.synced();
+    b.synced();
+    let locked = sb.path("locked");
+    std::fs::write(&locked, b"").unwrap();
+    let refuse = format!("scan.open:photo.jpeg:1:{}", locked.display());
+    let class_a = format!("photo.jpeg:{}", locked.display());
+    // The backoff a second, the keybag asked every 200 ms.
+    let da = Daemon::start_env(
+        &a,
+        &["--reconcile-secs", DAY],
+        &[
+            ("CAIRN_FP_REFUSE", &refuse),
+            ("CAIRN_FP_LOCKED_MAC", &class_a),
+            ("CAIRN_FP_TUNE", "daemon.unlock_asked_ms=200"),
+        ],
+    );
+    let db = Daemon::events_only(&b);
+    da.wait_state("synced");
+    db.wait_state("synced");
+    let said = "photo.jpeg: waiting for this Mac to be unlocked (data protection class A";
+    let held = |d: &Daemon| {
+        d.status()["skips"].as_array().is_some_and(|v| {
+            v.iter().any(|s| {
+                s.as_str()
+                    .is_some_and(|s| s.starts_with(said) && s.contains("os error 1"))
+            })
+        })
+    };
+
+    a.write("photo.jpeg", "v2 on a");
+    wait_for("the lock in a's status", &da.log.clone(), || held(&da));
+    // Nothing else waits on it.
+    a.write("other", "o");
+    wait_file(&db, b.path("other"), b"o");
+    assert_eq!(b.read("photo.jpeg"), b"v1");
+    // On the backoff it would sync every second or two: while the Mac stays locked, not once.
+    da.wait_rest();
+    let syncs = da.syncs();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(da.syncs(), syncs, "tried again while locked: {}", da.log());
+    assert!(held(&da), "{}", da.log());
+    assert_eq!(da.state(), "partial");
+    let status = a.cairn(&["status"]);
+    assert!(
+        status
+            .stdout
+            .lines()
+            .any(|l| l.starts_with(&format!("daemon: skipped: {said}"))),
+        "{}",
+        status.text()
+    );
+
+    // Unlocked: read at once, with no event to wake the daemon.
+    std::fs::remove_file(&locked).unwrap();
+    wait_file(&db, b.path("photo.jpeg"), b"v2 on a");
+    wait_for("the hold to clear", &da.log.clone(), || {
+        !held(&da) && da.state() == "synced"
+    });
+    assert!(
+        da.log().contains(&format!("skipped: {said}")),
+        "{}",
+        da.log()
+    );
+}
+
 /// With nothing to sync and nothing to retry, the feed is the only thing that can notice.
 #[test]
 fn an_idle_daemon_says_when_the_server_goes_away() {

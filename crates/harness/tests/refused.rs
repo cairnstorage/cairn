@@ -35,12 +35,17 @@ fn gate(sb: &Sandbox, point: &str, entry: &str) -> (PathBuf, String) {
 
 #[track_caller]
 fn says_refused(run: &Run, path: &str) {
+    says_refused_by(run, path, SAID);
+}
+
+#[track_caller]
+fn says_refused_by(run: &Run, path: &str, said: &str) {
     let line = run
         .stdout
         .lines()
         .find(|l| l.starts_with(&format!("skipped: {path}: waiting for permission")))
         .unwrap_or_else(|| panic!("no refusal of {path}: {}", run.text()));
-    assert!(line.contains(SAID), "not in the system's words: {line}");
+    assert!(line.contains(said), "not in the system's words: {line}");
     if cfg!(windows) {
         assert!(line.contains("security software"), "{line}");
     }
@@ -78,6 +83,100 @@ fn a_read_refused_mid_scan_is_held_reported_and_never_a_delete() {
     open(&lock);
     converge(&[&a, &b]);
     assert_eq!(b.read("f"), b"v2, written here");
+}
+
+/// A file a locked Mac keeps from every program, one of data protection class A, as 23 images WhatsApp
+/// saved on one Mac were: said for what it is, not as a permission to give, and held as any refusal is: no
+/// delete, no revision, the rest going on, and an edit from elsewhere not written over what changed
+/// here. The same refusal of a file of another class, or with the Mac unlocked, is the refusal it
+/// was. Unix only: EPERM is how macOS refuses it.
+#[cfg(unix)]
+#[test]
+fn a_file_a_locked_mac_keeps_is_said_for_what_it_is_and_held() {
+    let (sb, _s, a, b) = pair("refused-locked-mac");
+    a.write("photo.jpeg", "v1");
+    a.write("keep", "k");
+    a.synced();
+    b.synced();
+
+    a.write("photo.jpeg", "v2, edited here");
+    a.write("new", "n");
+    let gate = |name: &str| {
+        let file = sb.path(name);
+        fs::write(&file, b"").unwrap();
+        file
+    };
+    let (refusing, locked) = (gate("refusing"), gate("locked"));
+    let refuse = format!("scan.open:photo.jpeg:1:{}", refusing.display());
+    let mac = |entry: &str| format!("{entry}:{}", locked.display());
+    let class_a = mac("photo.jpeg");
+    let locked_env = [
+        ("CAIRN_FP_REFUSE", refuse.as_str()),
+        ("CAIRN_FP_LOCKED_MAC", class_a.as_str()),
+    ];
+    let run = a.sync_env(&locked_env);
+    assert_eq!(run.code, Some(3), "{}", run.text());
+    let line = run
+        .stdout
+        .lines()
+        .find(|l| {
+            l.starts_with(
+                "skipped: photo.jpeg: waiting for this Mac to be unlocked (data protection class A, \
+                 which macOS lets no program read while the Mac is locked: ",
+            )
+        })
+        .unwrap_or_else(|| panic!("not said for what it is: {}", run.text()));
+    assert!(
+        line.contains("os error 1"),
+        "not in the system's words: {line}"
+    );
+    assert!(line.ends_with("never taken for deleted"), "{line}");
+    assert!(!line.contains("give this user access"), "{line}");
+
+    b.synced();
+    assert_eq!(
+        b.read("photo.jpeg"),
+        b"v1",
+        "another device lost it or got a change"
+    );
+    assert_eq!(b.read("new"), b"n", "the rest was held back");
+
+    // An edit from elsewhere while it is locked: what changed here is not written over.
+    b.write("photo.jpeg", "v3 from b");
+    b.synced();
+    let run = a.sync_env(&locked_env);
+    assert_eq!(run.code, Some(3), "{}", run.text());
+    assert_eq!(a.read("photo.jpeg"), b"v2, edited here");
+
+    // Refused alike, a file of another class, or with the Mac unlocked, waits for permission.
+    let other = mac("other.jpeg");
+    for env in [
+        vec![
+            ("CAIRN_FP_REFUSE", refuse.as_str()),
+            ("CAIRN_FP_LOCKED_MAC", other.as_str()),
+        ],
+        vec![("CAIRN_FP_REFUSE", refuse.as_str())],
+    ] {
+        let run = a.sync_env(&env);
+        assert_eq!(run.code, Some(3), "{}", run.text());
+        says_refused_by(&run, "photo.jpeg", "os error 1");
+        assert!(!run.stdout.contains("unlocked"), "{}", run.text());
+    }
+    fs::remove_file(&locked).unwrap();
+    let run = a.sync_env(&locked_env);
+    says_refused_by(&run, "photo.jpeg", "os error 1");
+
+    open(&refusing);
+    let picture = converge(&[&a, &b]);
+    let mut got = vec![a.read("photo.jpeg")];
+    got.extend(a.conflict_copies("", "photo").iter().map(|c| a.read(c)));
+    got.sort();
+    assert_eq!(
+        got,
+        [b"v2, edited here".to_vec(), b"v3 from b".to_vec()],
+        "{:?}",
+        picture.names()
+    );
 }
 
 /// A write refused on apply, for a file that changed and for a new one: what is here stays as it was,

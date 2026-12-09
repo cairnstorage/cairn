@@ -28,6 +28,9 @@ pub enum SkipKind {
     /// A change made here in a folder this device's user may only read: it stays here as it is, and
     /// is never uploaded.
     ReadOnly,
+    /// A file macOS lets no program read while this Mac is locked, one of data protection class A
+    /// (NSFileProtectionComplete): held as it was, and read once the Mac is unlocked.
+    MacLocked,
 }
 
 impl SkipKind {
@@ -41,6 +44,7 @@ impl SkipKind {
                 | SkipKind::CannotApply
                 | SkipKind::ExcludedInTheWay
                 | SkipKind::ReadError
+                | SkipKind::MacLocked
         )
     }
 
@@ -71,6 +75,7 @@ impl SkipKind {
                 "the server has this name in another form, which this filesystem takes for the same name"
             }
             SkipKind::ReadOnly => "this folder is read-only for you, so a change made here is not uploaded",
+            SkipKind::MacLocked => "waiting for this Mac to be unlocked",
         }
     }
 
@@ -100,6 +105,9 @@ impl SkipKind {
             }
             SkipKind::ReadOnly => {
                 "it stays here as it is; to keep it, move it out of the sync root, and the server's version comes back; or ask a manager of the folder for write access, and it goes up"
+            }
+            SkipKind::MacLocked => {
+                "it is read by itself once the Mac is unlocked, and until then it stays as it was, never taken for deleted"
             }
         }
     }

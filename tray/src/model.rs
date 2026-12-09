@@ -186,7 +186,7 @@ pub fn headline(view: &RootView, now: Secs) -> String {
 
 /// The action a skip's text calls for, found by its reason.
 fn skip_action(text: &str) -> &'static str {
-    const KINDS: [SkipKind; 14] = [
+    const KINDS: [SkipKind; 15] = [
         SkipKind::Fifo,
         SkipKind::Socket,
         SkipKind::CharDevice,
@@ -201,6 +201,7 @@ fn skip_action(text: &str) -> &'static str {
         SkipKind::ReadError,
         SkipKind::Unsupported,
         SkipKind::SameNameOnServer,
+        SkipKind::MacLocked,
     ];
     KINDS
         .iter()

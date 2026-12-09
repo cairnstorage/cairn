@@ -680,6 +680,18 @@ fn read_failure(e: &std::io::Error) -> (SkipKind, String) {
     }
 }
 
+/// As `read_failure`, for a file whose open or read was refused: one macOS keeps from every program
+/// while this Mac is locked is said for what it is, and waits for the unlock.
+fn file_failure(dir: &Dir, raw: &[u8], e: &std::io::Error) -> (SkipKind, String) {
+    if crate::refusal::of(e) == Some(Refusal::Permission) && crate::refusal::locked_out(dir, raw) {
+        return (
+            SkipKind::MacLocked,
+            format!("{}: {e}", crate::refusal::MAC_LOCKED_WHY),
+        );
+    }
+    read_failure(e)
+}
+
 impl Walk<'_> {
     /// A folder found in the one the walk is in, named `name`.
     fn new_folder(&mut self, name: &Name) -> u32 {
@@ -864,7 +876,10 @@ impl Walk<'_> {
 
     fn unobservable(&mut self, path: &[Name], kind: SkipKind, detail: Option<String>) {
         self.skip(path, kind, detail);
-        if matches!(kind, SkipKind::PermissionDenied | SkipKind::ReadError) {
+        if matches!(
+            kind,
+            SkipKind::PermissionDenied | SkipKind::ReadError | SkipKind::MacLocked
+        ) {
             self.refused.push(path.to_vec());
         }
         self.unobserved.push(path.to_vec());
@@ -1075,7 +1090,7 @@ impl Walk<'_> {
                 // in the system's own words, and read again next time. Never a delete.
                 Err(e) => {
                     self.forget_link(&st);
-                    let (kind, detail) = read_failure(&e);
+                    let (kind, detail) = file_failure(dir, raw, &e);
                     return self.unobservable(path, kind, Some(detail));
                 }
             };
@@ -1108,7 +1123,8 @@ impl Walk<'_> {
                         continue;
                     }
                     self.forget_link(&st);
-                    let (kind, detail) = read_failure(&e);
+                    // A Mac locking mid-read refuses a descriptor opened before it, too.
+                    let (kind, detail) = file_failure(dir, raw, &e);
                     return self.unobservable(path, kind, Some(detail));
                 }
             };

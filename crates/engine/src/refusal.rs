@@ -111,6 +111,111 @@ pub fn describe(e: &io::Error) -> String {
     }
 }
 
+/// What a file a locked Mac keeps from every program is, said before the system's own words for it.
+pub const MAC_LOCKED_WHY: &str =
+    "data protection class A, which macOS lets no program read while the Mac is locked";
+
+/// Whether this file, refused, is one macOS keeps from every program for now rather than from this
+/// user: a file of data protection class A (NSFileProtectionComplete), whose key macOS drops while
+/// the Mac is locked (on an M3 with macOS 27, 10 s after its screen locked, though Apple's guide
+/// has it at log out on Apple silicon), with this user's keybag locked. Asked only of a refusal: a
+/// file of another class, one refused with the Mac unlocked, or one this cannot tell about is the
+/// refusal it was. WhatsApp saves its images in class A.
+pub fn locked_out(dir: &crate::fsops::Dir, name: &[u8]) -> bool {
+    if let Some(held) = cairn_failpoint::locked_mac(Some(name)) {
+        return held;
+    }
+    #[cfg(target_os = "macos")]
+    return mac::class_a(dir.fd(), name) && matches!(mac::keybag(), Some(1 | 2));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dir, name);
+        false
+    }
+}
+
+/// Whether this Mac is locked now, its user's keybag with it, so that no file of class A can be read:
+/// while it is, what only such a file holds back waits for the unlock. Locking, the screen locked and
+/// the key not yet dropped, is not: those files are read then.
+pub fn mac_locked() -> bool {
+    if let Some(locked) = cairn_failpoint::locked_mac(None) {
+        return locked;
+    }
+    #[cfg(target_os = "macos")]
+    return mac::keybag() == Some(1);
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::ffi::{c_int, c_void, CString};
+    use std::os::fd::{AsRawFd, BorrowedFd};
+    use std::sync::OnceLock;
+
+    /// PROTECTION_CLASS_A, of sys/fcntl.h.
+    pub const CLASS_A: u32 = 1;
+
+    /// Whether this entry of the folder is a file of data protection class A, by `getattrlistat`,
+    /// which macOS answers of a locked file too, as it does a stat.
+    pub fn class_a(dir: BorrowedFd<'_>, name: &[u8]) -> bool {
+        let Ok(name) = CString::new(name) else {
+            return false;
+        };
+        let mut want = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_DATA_PROTECT_FLAGS,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        // The length of what follows, then the class.
+        let mut got = [0u32; 2];
+        // SAFETY: a folder's descriptor, a C string, and a buffer of the size given.
+        let done = unsafe {
+            libc::getattrlistat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                std::ptr::from_mut(&mut want).cast::<c_void>(),
+                got.as_mut_ptr().cast::<c_void>(),
+                std::mem::size_of_val(&got),
+                libc::FSOPT_NOFOLLOW.into(),
+            )
+        };
+        done == 0 && got[1] == CLASS_A
+    }
+
+    type GetLockState = unsafe extern "C" fn(*const c_void) -> c_int;
+
+    /// This user's keybag, as MobileKeyBag's `MKBGetDeviceLockState` says it: 0 unlocked, 1 locked,
+    /// 2 locking (the screen locked, the key still held), 3 no passcode; `None` if it cannot be asked.
+    /// A private framework, loaded once and for good, as a system's own is let into a signed program.
+    pub fn keybag() -> Option<c_int> {
+        static GET: OnceLock<Option<GetLockState>> = OnceLock::new();
+        let get = (*GET.get_or_init(|| {
+            // SAFETY: a system framework, never closed.
+            let lib = unsafe {
+                libc::dlopen(
+                    c"/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag"
+                        .as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                )
+            };
+            if lib.is_null() {
+                return None;
+            }
+            // SAFETY: a handle dlopen gave, and a symbol name that is a C string.
+            let f = unsafe { libc::dlsym(lib, c"MKBGetDeviceLockState".as_ptr()) };
+            // SAFETY: `int MKBGetDeviceLockState(CFDictionaryRef options)`, the framework kept loaded.
+            (!f.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, GetLockState>(f) })
+        }))?;
+        // SAFETY: no options, which it takes as the device's own state.
+        Some(unsafe { get(std::ptr::null()) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +259,49 @@ mod tests {
     fn the_hint_names_no_program() {
         assert!(!WINDOWS_HINT.to_lowercase().contains("defender"));
         assert!(!WINDOWS_HINT.to_lowercase().contains("antivirus"));
+    }
+
+    /// On a Mac: a file made class A is told from one of the default class C, by the folder's
+    /// descriptor and its name, and the keybag answers. Locked, macOS lets no file be made class A,
+    /// which is the lock itself.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_class_a_file_is_told_and_the_keybag_answers() {
+        use std::os::fd::AsRawFd;
+        /// F_SETPROTECTIONCLASS, of sys/fcntl.h.
+        const F_SETPROTECTIONCLASS: std::ffi::c_int = 64;
+        let state = mac::keybag();
+        assert!(matches!(state, Some(0..=3)), "{state:?}");
+        let at = std::env::temp_dir().join(format!("cairn-class-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&at).unwrap();
+        std::fs::write(at.join("c"), b"c").unwrap();
+        let a = std::fs::File::create(at.join("a")).unwrap();
+        // SAFETY: a descriptor of a file just made, and an int argument.
+        let set = unsafe {
+            libc::fcntl(
+                a.as_raw_fd(),
+                F_SETPROTECTIONCLASS,
+                mac::CLASS_A as std::ffi::c_int,
+            )
+        };
+        let dir = crate::fsops::Dir::open_root(&at).unwrap();
+        if state == Some(1) {
+            assert_eq!(set, -1, "made class A while locked");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
+        } else {
+            assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+            assert!(mac::class_a(dir.fd(), b"a"));
+            // Unlocked: a refusal of it is anything but the lock.
+            assert!(!locked_out(&dir, b"a"));
+        }
+        assert!(!mac::class_a(dir.fd(), b"c"));
+        assert!(!mac::class_a(dir.fd(), b"missing"));
+        assert!(!locked_out(&dir, b"c"));
+        drop(a);
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     #[cfg(windows)]

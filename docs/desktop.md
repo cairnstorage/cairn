@@ -54,6 +54,11 @@ works). macOS asks once, "Allow "Cairn" to find devices on local networks?"; unt
 connection fails with "No route to host" and nothing syncs, though nothing is lost. A server reached through a
 router, not on the Mac's own network, needs no permission.
 
+A file of data protection class A, as WhatsApp saves its images, cannot be read by any program while the Mac is
+locked. If a sync needs to read one then, because it changed just before the lock, it says `waiting for this Mac
+to be unlocked`, holds it as it was, nothing of it sent or deleted, and reads it once the Mac is unlocked; the
+rest syncs meanwhile.
+
 ## Windows
 
 Run the daemon under something that starts it again whenever it exits, as a scheduled task with a script that

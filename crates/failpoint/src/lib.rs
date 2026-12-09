@@ -34,6 +34,9 @@
 //!   refuses a watch past its limit. Not a step either.
 //! - `CAIRN_FP_LOST_EVENT=<name>`: `event_lost` says yes for an event about an entry of that name, as
 //!   a write through a mapping sends none. Not a step either.
+//! - `CAIRN_FP_LOCKED_MAC=<entry>:<while>`: `locked_mac` takes this Mac for locked while the file
+//!   `<while>` exists, and that entry (`*` for any) for one of data protection class A, which macOS lets
+//!   no program read while it is. Not a step either.
 
 use std::io;
 
@@ -160,6 +163,20 @@ pub fn event_lost(name: &[u8]) -> bool {
     {
         let _ = name;
         false
+    }
+}
+
+/// A Mac's lock as a test makes it, `None` where the system is to be asked: for `None`, whether this
+/// Mac is locked; for an entry, whether it is one macOS keeps from every program for now, a file of
+/// data protection class A with the Mac locked.
+#[inline]
+pub fn locked_mac(entry: Option<&[u8]>) -> Option<bool> {
+    #[cfg(feature = "enabled")]
+    return imp::locked_mac(entry);
+    #[cfg(not(feature = "enabled"))]
+    {
+        let _ = entry;
+        None
     }
 }
 
@@ -333,6 +350,17 @@ mod imp {
     #[cfg(windows)]
     pub fn named(var: &str, name: &[u8]) -> bool {
         std::env::var(var).is_ok_and(|v| v.as_bytes() == name)
+    }
+
+    pub fn locked_mac(entry: Option<&[u8]>) -> Option<bool> {
+        let spec = std::env::var("CAIRN_FP_LOCKED_MAC").ok()?;
+        // The file to watch for may hold a drive's colon: it is whatever follows the first.
+        let (name, path) = spec.split_once(':')?;
+        let locked = std::path::Path::new(path).exists();
+        Some(match entry {
+            None => locked,
+            Some(entry) => locked && (name == "*" || name.as_bytes() == entry),
+        })
     }
 
     pub fn unsupported(name: &str) -> bool {

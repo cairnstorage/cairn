@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**Changed:**
+
+- On a Mac, a file of data protection class A, which macOS lets no program read while the Mac is locked (WhatsApp
+  saves its images so), is said for what it is when a sync needs to read it then: `waiting for this Mac to be
+  unlocked (data protection class A, ...)`, where it said `waiting for permission` and to give this user access.
+  It is held as any refused file is, nothing of it sent or deleted, and the daemon, rather than syncing again
+  every minute while the Mac stays locked, asks it every 5 seconds whether it is unlocked and reads the file then.
+
 ## 0.1.42 2026-12-09
 
 **Added:**

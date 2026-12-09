@@ -406,8 +406,12 @@ that guards files, a failing disk: told by the kind of error, never by which pro
 file blocked or removed as a threat among them), is held as it was: no delete, no revision, nothing of it
 reverted elsewhere. It is named with the system's own words, and on Windows the hint that another program or
 security software may block it, in a sync's report, `cairn status` the daemon's status, log and tray, and
-tried again on the backoff, holding nothing else back, until it clears by itself once let in. A tree most of
-which is refused pauses as one most of which vanished does, and `--allow-mass-delete` does not lift that,
+tried again on the backoff, holding nothing else back, until it clears by itself once let in. A Mac's file of data
+protection class A (NSFileProtectionComplete, as WhatsApp saves images) is refused to every program while the Mac
+is locked, from about 10 s after its screen locks (seen on an M3 with macOS 27, though Apple's guide has Apple
+silicon drop that key only at log out): told by its class and the user's keybag, it is said as waiting for the Mac
+to be unlocked, and the daemon asks the keybag every few seconds rather than syncing on the backoff, reading it
+once unlocked. A tree most of which is refused pauses as one most of which vanished does, and `--allow-mass-delete` does not lift that,
 since nothing is deleted. What is gone, whatever took it, is a delete as before, which `cairn deleted`
 lists to bring back. A request
 the network fails in a way that says nothing about the request (no socket buffers, a connection reset,
