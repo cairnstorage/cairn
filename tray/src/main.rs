@@ -17,12 +17,15 @@ mod native;
 mod registry;
 mod settings;
 mod update;
+#[cfg(feature = "gui")]
+mod window;
 
 use cairn_protocol::local::{registry_path, user_dir, Direction, Reply, Request};
 use hub::{Link, RootView};
 use link::LinkError;
 use std::io::Write;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// A line on stdout; once nobody reads it, as in `cairn-tray --probe | head`, the probe stops.
@@ -35,14 +38,23 @@ macro_rules! say {
 }
 
 const USAGE: &str =
-    "usage: cairn-tray [--open TAB | --probe [--conflicts] | --login on|off | --version]
+    "usage: cairn-tray [--open TAB | --window TAB | --probe [--conflicts] | --login on|off | --version]
   (none)       the tray icon, its menu and window
   --open TAB   the same, with its window open at status, recent, problems, conflicts,
                deleted or settings
+  --window TAB the window alone, as the tray starts it in a process of its own: it ends
+               when it is closed, and when its standard input closes, as the tray's end does
   --probe      print, with no window, what the tray would show for each root; exit 2 if the
                registry of roots cannot be read. With --conflicts, the open conflicts too, as
                each daemon lists them
   --login on   start the tray at login (off: no longer)";
+
+/// The window's tabs, as `--open` and `--window` take them.
+macro_rules! tabs {
+    () => {
+        "status" | "recent" | "problems" | "conflicts" | "deleted" | "settings"
+    };
+}
 
 fn main() -> ExitCode {
     // What this program's file is, to tell later that an update has replaced it.
@@ -71,9 +83,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         [] => tray(None),
-        ["--open", tab @ ("status" | "recent" | "problems" | "conflicts" | "deleted" | "settings")] => {
-            tray(Some(tab))
-        }
+        ["--open", tab @ tabs!()] => tray(Some(tab)),
+        ["--window", tab @ tabs!()] => window(tab),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(64)
@@ -132,6 +143,33 @@ fn tray(_: Option<&str>) -> ExitCode {
     ExitCode::from(64)
 }
 
+/// This process is a tray's window (`--window`), and its log lines say so.
+static WINDOW: AtomicBool = AtomicBool::new(false);
+
+/// The window alone, in the process the tray started for it: it takes no lock, as the tray holds
+/// that, and follows the daemons itself while it is open.
+#[cfg(feature = "gui")]
+fn window(tab: &str) -> ExitCode {
+    WINDOW.store(true, Ordering::Relaxed);
+    if let Some(e) = settings::load() {
+        log(&format!(
+            "{e}: using the defaults until a setting is changed"
+        ));
+    }
+    match gui::run_window(hub::Hub::start_window(), tab) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            log(&e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "gui"))]
+fn window(_: &str) -> ExitCode {
+    tray(None)
+}
+
 /// `Ok(None)` when another holds it.
 #[cfg(feature = "gui")]
 fn single() -> std::io::Result<Option<Option<std::fs::File>>> {
@@ -162,6 +200,12 @@ fn single() -> std::io::Result<Option<Option<std::fs::File>>> {
 /// A line in `tray.log` in the user's Cairn directory, and on stderr: on Windows the tray has no
 /// console, so the file is the only place a failure can be read later.
 pub fn log(line: &str) {
+    let window = if WINDOW.load(Ordering::Relaxed) {
+        "window: "
+    } else {
+        ""
+    };
+    let line = format!("{window}{line}");
     eprintln!("cairn-tray: {line}");
     let Some(dir) = user_dir() else { return };
     let path = dir.join("tray.log");

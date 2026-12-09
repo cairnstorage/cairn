@@ -1,5 +1,6 @@
 //! The tray icon, its menu and the window, through Tauri. Everything here only shows the hub's state
-//! and passes a person's choice on to the daemon or to `actions`.
+//! and passes a person's choice on to the daemon or to `actions`. The window runs in a process of its
+//! own, the same program started by the tray (`window`), so the tray's process never makes a webview.
 
 use crate::actions::{self, ConflictAction};
 use crate::glyph::{self, Glyph};
@@ -9,6 +10,7 @@ use crate::link;
 use crate::model::{self, Light, Problem};
 use crate::native;
 use crate::settings::{self, Clock};
+use crate::window::{self, Line};
 use cairn_protocol::local::{
     self as local_api, Activity, Change, DeletedItem, Direction, Reply, Request, Secs,
     DEFAULT_DELETED_DAYS, MAX_RECENT,
@@ -26,37 +28,25 @@ use tauri::menu::{
     Submenu,
 };
 use tauri::tray::{TrayIcon, TrayIconBuilder};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
+use tauri::{AppHandle, WebviewUrl, WebviewWindowBuilder, Wry};
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
 /// For a click that reaches the tray by `native` rather than by Tauri.
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
-fn hub() -> &'static Arc<Hub> {
+pub(crate) fn hub() -> &'static Arc<Hub> {
     HUB.get().expect("the hub starts before the window")
 }
 
+/// The app's configuration and the window's page, built into the program once for both processes.
+fn context() -> tauri::Context<Wry> {
+    tauri::generate_context!()
+}
+
+/// The tray: its icon and menu, and no webview, as the window is a process of its own.
 pub fn run(hub: Arc<Hub>, open: Option<String>) -> Result<(), String> {
     let _ = HUB.set(hub);
     let app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![
-            snapshot,
-            act,
-            refresh_conflicts,
-            conflict,
-            deleted,
-            undelete,
-            forget,
-            open_folder,
-            open_server,
-            show_change,
-            copy_change_path,
-            set_login,
-            set_clock,
-            set_update_policy,
-            update_now,
-            close_window
-        ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -80,14 +70,62 @@ pub fn run(hub: Arc<Hub>, open: Option<String>) -> Result<(), String> {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context())
         .map_err(|e| format!("cannot start the tray: {e}"))?;
     app.run(|_, event| {
         if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-            // The window closing is no reason to go: only Quit is.
+            // Only Quit is a reason to go.
             if code.is_none() {
                 api.prevent_exit();
             }
+        }
+    });
+    Ok(())
+}
+
+/// The window, in the process the tray started for it (`cairn-tray --window`): it ends when the
+/// window closes, and when the tray does.
+pub fn run_window(hub: Arc<Hub>, tab: &str) -> Result<(), String> {
+    let _ = HUB.set(hub);
+    self::hub().ask_tab(tab);
+    let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            snapshot,
+            act,
+            refresh_conflicts,
+            conflict,
+            deleted,
+            undelete,
+            forget,
+            open_folder,
+            open_server,
+            show_change,
+            copy_change_path,
+            set_login,
+            set_clock,
+            set_update_policy,
+            update_now,
+            close_window
+        ])
+        .setup(move |app| {
+            // As the tray: no Dock icon, nor a menu bar of its own.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("Cairn Tray")
+                .inner_size(780.0, 560.0)
+                .min_inner_size(480.0, 320.0)
+                .build()?;
+            let _ = w.set_focus();
+            window::listen_to_tray(app.handle().clone());
+            Ok(())
+        })
+        .build(context())
+        .map_err(|e| format!("cannot open the window: {e}"))?;
+    app.run(|_, event| {
+        // The window has closed, by its ×, Escape or the tray's end, and this process goes with it.
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            window::closed();
         }
     });
     Ok(())
@@ -431,6 +469,7 @@ fn refresh(app: AppHandle, tray: TrayIcon) {
         if !restarting && crate::update::replaced() {
             restarting = true;
             crate::log("this tray's program has been replaced, by an update or by hand: starting the new one");
+            window::end();
             let e = crate::update::restart();
             crate::log(&e);
             hub().notice(format!(
@@ -863,29 +902,11 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
     }
 }
 
-fn show_window(app: &AppHandle, tab: &str) {
-    hub().ask_tab(tab);
-    let app = app.clone();
-    // Off the event loop: building a webview from inside its handler can wait on that same loop.
-    std::thread::spawn(move || {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.unminimize();
-            let _ = w.show();
-            let _ = w.set_focus();
-            return;
-        }
-        let built = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
-            .title("Cairn Tray")
-            .inner_size(780.0, 560.0)
-            .min_inner_size(480.0, 320.0)
-            .build();
-        match built {
-            Ok(w) => {
-                let _ = w.set_focus();
-            }
-            Err(e) => crate::log(&format!("cannot open the window: {e}")),
-        }
-    });
+/// The window at `tab`, in its own process, started if none runs.
+fn show_window(_app: &AppHandle, tab: &str) {
+    let tab = tab.to_string();
+    // Off the event loop: it may wait on a window busy reading what the tray said.
+    std::thread::spawn(move || window::show(&tab));
 }
 
 fn open_folder_of(root_id: &str) -> Result<(), String> {
@@ -969,6 +990,15 @@ struct UiUpdate {
 /// When Check for updates was last clicked here, in seconds: the window shows checking until a run ends after it.
 static ASKED: Mutex<Option<Secs>> = Mutex::new(None);
 
+pub(crate) fn asked() -> Option<Secs> {
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Told by the other process: the tray keeps it for the next window.
+pub(crate) fn set_asked(at: Secs) {
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+}
+
 /// How long checking is shown with no run ended: a run a person asks for waits up to 15 minutes for
 /// another updater here, and then downloads.
 const ASKED_FOR: Secs = 20 * 60;
@@ -1025,8 +1055,7 @@ fn ui_update(s: &State) -> UiUpdate {
         Link::Up(d) if !d.version.is_empty() => Some(d.version.as_str()),
         _ => None,
     }));
-    let asked = *ASKED.lock().unwrap_or_else(|e| e.into_inner());
-    let p = progress(&st, &running, asked, model::now_secs());
+    let p = progress(&st, &running, asked(), model::now_secs());
     UiUpdate {
         policy,
         tray_version: tray,
@@ -1219,16 +1248,35 @@ async fn act(root_id: String, what: String) -> Result<(), String> {
     .await
 }
 
+/// Tells the tray a root's open conflicts as this window's hub has them now, so its menu shows them too.
+fn tell_conflicts(root_id: &str) {
+    if let Some((at, list)) = hub().root(root_id).and_then(|r| r.conflicts) {
+        window::tell(&Line::Conflicts {
+            root_id: root_id.to_string(),
+            at,
+            list,
+        });
+    }
+}
+
 #[tauri::command]
 async fn refresh_conflicts(root_id: String) -> Result<(), String> {
-    blocking(move || hub().fetch_conflicts(&root_id).map(drop)).await
+    blocking(move || {
+        let r = hub().fetch_conflicts(&root_id).map(drop);
+        tell_conflicts(&root_id);
+        r
+    })
+    .await
 }
 
 #[tauri::command]
 async fn conflict(root_id: String, seq: u64, what: String) -> Result<String, String> {
     blocking(move || {
         let action = ConflictAction::parse(&what).ok_or(format!("no such action: {what}"))?;
-        actions::conflict(hub(), &root_id, seq, action)
+        // It asks the daemon for the list first, which the tray is told of whatever came of it.
+        let r = actions::conflict(hub(), &root_id, seq, action);
+        tell_conflicts(&root_id);
+        r
     })
     .await
 }
@@ -1262,6 +1310,10 @@ async fn deleted(root_id: String, days: u32) -> Result<UiDeletedList, String> {
             Ok(Reply::Deleted { head, items }) => {
                 if days == DEFAULT_DELETED_DAYS {
                     hub().keep_deleted(&root_id, Ok(items.clone()));
+                    window::tell(&Line::Deleted {
+                        root_id: root_id.clone(),
+                        list: Ok(items.clone()),
+                    });
                 }
                 let at = model::now_secs();
                 Ok(UiDeletedList {
@@ -1293,6 +1345,7 @@ async fn undelete(root_id: String, ids: Vec<String>) -> Result<String, String> {
         move || match link::ask(&root_id, Request::Undelete { ids }, DELETED_WAIT) {
             Ok(Reply::Undeleted { items, already, .. }) => {
                 hub().deleted_changed(&root_id);
+                window::tell(&Line::Undeleted(root_id.clone()));
                 let mut lines = Vec::new();
                 if items.len() > 3 {
                     lines.push(format!("Brought back {} items.", items.len()));
@@ -1405,7 +1458,8 @@ async fn update_now() -> Result<String, String> {
         for id in up {
             match link::tell(&id, Request::UpdateNow) {
                 Ok(()) => {
-                    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+                    set_asked(at);
+                    window::tell(&Line::UpdateAsked(at));
                     return Ok(String::new());
                 }
                 Err(e) => last = e,
@@ -1416,13 +1470,20 @@ async fn update_now() -> Result<String, String> {
     .await
 }
 
-/// The window's next snapshot shows the new clock; the menu's next redraw, within two seconds, too.
+/// The window's next snapshot shows the new clock; the menu's next redraw, within two seconds, too, as
+/// the tray reads the settings again.
 #[tauri::command]
 async fn set_clock(clock: Clock) -> Result<(), String> {
-    blocking(move || settings::set_clock(clock)).await
+    blocking(move || {
+        settings::set_clock(clock)?;
+        window::tell(&Line::Settings);
+        Ok(())
+    })
+    .await
 }
 
-/// Escape in the window, as its × does: closed, and built anew the next time it is asked for.
+/// Escape in the window, as its × does: closed, its process ending, and started anew the next time
+/// the window is asked for.
 #[tauri::command]
 async fn close_window(window: tauri::WebviewWindow) -> Result<(), String> {
     window

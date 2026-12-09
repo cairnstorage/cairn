@@ -51,6 +51,14 @@ pub fn remember_start() {
     });
 }
 
+/// This program's path, as it was started: what the tray starts its window from.
+pub fn program() -> Option<PathBuf> {
+    match START.get() {
+        Some(Some((path, _))) => Some(path.clone()),
+        _ => std::env::current_exe().ok(),
+    }
+}
+
 /// Another program is at this one's path: an update, or a person, put it there.
 pub fn replaced() -> bool {
     match START.get() {

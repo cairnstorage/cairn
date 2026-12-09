@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+**Changed:**
+
+- The tray's window is a process of its own, the same program, which the tray starts when the window is asked
+  for and which ends when the window closes, taking its web engine's processes with it. On macOS the three that
+  Activity Monitor lists under the tray's name once its window has been opened, the page `tauri://localhost`,
+  Graphics and Media and Networking, no longer stay: Networking ran for as long as the tray did, and the tray
+  itself held 38 MB once its window had closed, 25 MB now. On Linux WebKitGTK's two processes, the page's at
+  some 200 MB, stayed the same way. Closing the window, quitting the tray, an update restarting it or the tray
+  ending by any means ends the window too; the menu bar icon and the window are otherwise as they were.
+
 ## 0.1.43 2026-12-09
 
 **Changed:**

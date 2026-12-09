@@ -185,7 +185,13 @@ pub struct State {
     pub tab: (u64, String),
     /// Something a person should read: an action from the menu that failed, say. Numbered as `tab`.
     pub notice: (u64, String),
+    /// Conflicts told of a root not yet read from the registry, for when it is: the window's hub is
+    /// told the tray's as it starts, and may read the registry after.
+    pub(crate) told: Vec<(String, Listed<OpenConflict>)>,
 }
+
+/// A list as a daemon last answered for it, and when.
+pub type Listed<T> = (Secs, Result<Vec<T>, String>);
 
 #[derive(Default)]
 pub struct Hub {
@@ -200,6 +206,16 @@ impl Hub {
         std::thread::spawn(move || h.watch_registry());
         let h = hub.clone();
         std::thread::spawn(move || h.poll_lists());
+        hub
+    }
+
+    /// The window's, in its own process: it follows each daemon, and asks for a list only when the
+    /// window does, as the tray's hub asks for them and tells the window what it was told
+    /// ([`Hub::set_conflicts`]).
+    pub fn start_window() -> Arc<Hub> {
+        let hub = Arc::new(Hub::default());
+        let h = hub.clone();
+        std::thread::spawn(move || h.watch_registry());
         hub
     }
 
@@ -298,10 +314,15 @@ impl Hub {
                                 None => {
                                     let alive = Arc::new(AtomicBool::new(true));
                                     start.push((entry.root_id.clone(), alive.clone()));
+                                    let told = s
+                                        .told
+                                        .iter()
+                                        .position(|(id, _)| *id == entry.root_id)
+                                        .map(|i| s.told.swap_remove(i).1);
                                     s.roots.push(RootView {
                                         entry,
                                         link: Link::Connecting,
-                                        conflicts: None,
+                                        conflicts: told,
                                         deleted: None,
                                         conflicts_asked: Asked::default(),
                                         deleted_asked: Asked::default(),
@@ -418,6 +439,19 @@ impl Hub {
         };
         self.keep_deleted(root_id, r.clone());
         r
+    }
+
+    /// Keeps a root's open conflicts as another hub was told them; kept for a root not read yet.
+    pub fn set_conflicts(&self, root_id: &str, listed: Listed<OpenConflict>) {
+        self.update(
+            |s| match s.roots.iter_mut().find(|r| r.entry.root_id == root_id) {
+                Some(r) => r.conflicts = Some(listed),
+                None => {
+                    s.told.retain(|(id, _)| id != root_id);
+                    s.told.push((root_id.to_string(), listed));
+                }
+            },
+        );
     }
 
     /// Keeps what the window was told was deleted, when it asked for the days the menu shows.
