@@ -2,8 +2,12 @@
 # What CI's release build needs from the system: musl-tools, as it links C statically, and qemu-user, which runs
 # the aarch64 client for its checks and smoke test (scripts/release.sh). GitHub's runners once could not resolve any of
 # Ubuntu's own hosts for hours while everything else resolved, so apt only chooses the packages here, from the
-# image's signed index; each file comes from the first of several mirrors of Ubuntu's archive that serves it,
-# and dpkg installs it only once it matches the SHA256 that index gives it.
+# image's signed index, never updated; each file comes from the first of several mirrors of Ubuntu's archive that
+# serves it, and dpkg installs it only once it matches the SHA256 that index gives it.
+# apt chooses from the release's own suite, the one named for its codename, which is frozen at the release: its
+# files stay in every mirror's pool for as long as the release is supported. An update's file leaves the pool as
+# soon as a newer update replaces it, while an image's index, weeks old, still names it: qemu-user's 1ubuntu3.3,
+# replaced by 3.4, was a 404 on every mirror, and so was every run until this chose the release's own.
 set -euo pipefail
 
 mirrors=(
@@ -17,8 +21,21 @@ sudo=; [ "$(id -u)" = 0 ] || sudo=sudo
 
 dir=$(mktemp -d)
 trap 'rm -rf -- "$dir"' EXIT
+codename=$(. /etc/os-release && echo "${VERSION_CODENAME-}")
+if [ -z "$codename" ]; then
+    echo "/etc/os-release names no codename" >&2
+    exit 1
+fi
+# Above the updates' 500 and below 1000, which alone would take an installed package back to an older version.
+printf 'Package: *\nPin: release a=%s\nPin-Priority: 990\n' "$codename" > "$dir/preferences"
+apt=(-o "Dir::Etc::Preferences=$dir/preferences")
+policy=$(apt-cache "${apt[@]}" policy)
+if ! grep -q '^ *990 ' <<<"$policy"; then
+    echo "apt's index holds no suite $codename, the release's own" >&2
+    exit 1
+fi
 # One line a file still to install: 'URI' name size hash, the URI by the image's source.
-apt-get install --no-install-recommends --print-uris -qq -y "${packages[@]}" > "$dir/uris"
+apt-get "${apt[@]}" install --no-install-recommends --print-uris -qq -y "${packages[@]}" > "$dir/uris"
 if [ ! -s "$dir/uris" ]; then
     echo "${packages[*]}: installed already"
     exit 0

@@ -27,7 +27,8 @@ jobs:
       - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       # musl-gcc, for the C the release build links statically, and qemu-user, which runs the aarch64 client
       # it cross-builds. Not by apt alone: GitHub's runners once resolved none of Ubuntu's hosts for hours,
-      # which held every run before its first test.
+      # which held every run before its first test. Each as the release shipped it, whose file stays on every
+      # mirror, where the image's index, weeks old, may name an update that a newer one has replaced.
       - run: bash .github/install-release-tools.sh
       # zig, the aarch64 client's C compiler and linker under cargo-zigbuild.
       - uses: mlugg/setup-zig@v2
