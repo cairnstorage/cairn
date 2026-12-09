@@ -114,17 +114,45 @@ grep -q "Sync is paused" "$work/paused.out"
 daemon_a=$!
 "$bin/cairn" --root "$work/b" daemon --reconcile-secs 86400 >"$work/daemon-b.out" &
 daemon_b=$!
-wait_for() {
-    for _ in $(seq 400); do
-        [ "$(cat "$1" 2>/dev/null)" = "$2" ] && return 0
+daemons_said() {
+    for d in a b; do
+        echo "daemon $d said:"
+        cat "$work/daemon-$d.out"
+        ls -la "$work/$d"
+    done >&2
+}
+# A round trip takes a second or two, under load and under qemu too. A minute is what nothing but a change lost
+# takes, which only the reconcile, a day away here, would bring: then both daemons' logs and trees say why.
+wait_for() { # <file> <what it is to hold>
+    local until=$((SECONDS + 60))
+    until [ "$(cat "$1" 2>/dev/null)" = "$2" ]; do
+        if [ "$SECONDS" -ge "$until" ]; then
+            echo "smoke test: $1 never held $2 in a minute" >&2
+            daemons_said
+            return 1
+        fi
         sleep 0.05
     done
-    echo "$1 never held $2" >&2
-    return 1
+}
+# Until a root's daemon is between syncs: after a file it brought is there, until the sync that brought it has
+# recorded it. An edit in the moment between the file's rename and that record is taken for one made on another
+# version, and kept as a conflict copy, so `pulled` went to a copy and never reached a, under load, at about one
+# run in three.
+between_syncs() { # <root>
+    local until=$((SECONDS + 60))
+    until [[ $("$bin/cairn" --root "$1" ask status 2>/dev/null) == *'"syncing":false'* ]]; do
+        if [ "$SECONDS" -ge "$until" ]; then
+            echo "smoke test: the daemon of $1 has not ended its sync in a minute" >&2
+            daemons_said
+            return 1
+        fi
+        sleep 0.05
+    done
 }
 sleep 1
 echo pushed >"$work/a/from-daemon"
 wait_for "$work/b/from-daemon" pushed
+between_syncs "$work/b"
 echo pulled >"$work/b/from-daemon"
 wait_for "$work/a/from-daemon" pulled
 kill "$daemon_a" "$daemon_b"; wait "$daemon_a" "$daemon_b" 2>/dev/null || true; daemon_a="" daemon_b=""
