@@ -582,7 +582,10 @@ fn what_a_listing_behind_hides_is_an_edit_alone_and_the_check_finds_it() {
     assert_eq!(was, b"first", "{}", da.log());
     assert_eq!(a.read("d0/secret"), b"edited, one name");
     wait_file(&db, &b.path("d0/secret"), b"edited, one name");
-    assert!(da.log().contains("checked the ledger against the state"));
+    // Said as the sync ends, a while after what it sent has arrived.
+    wait_for("the check", &da, || {
+        da.log().contains("checked the ledger against the state")
+    });
     assert_eq!(a.read("d0/secret"), b"edited, one name");
 }
 
