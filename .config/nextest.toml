@@ -46,6 +46,7 @@ filter = """
     test(=a_state_of_version_1_is_moved_by_the_next_sync_and_holds_the_same) |
     test(=a_kill_anywhere_in_the_move_leaves_one_layout_or_the_other_whole) |
     test(=an_edit_whose_event_was_lost_waits_for_the_check_or_the_reconcile) |
+    test(=what_a_listing_behind_hides_is_an_edit_alone_and_the_check_finds_it) |
     test(=a_join_slower_than_a_busy_device_still_agrees) |
     test(=a_server_moves_a_database_of_schema_3_when_it_starts_and_answers_the_same) |
     test(=a_long_offline_device_does_not_bring_back_what_was_deleted) |
@@ -130,6 +131,7 @@ default-filter = """not (
     test(=the_daemon_compacts_a_state_its_join_left_mostly_free) |
     test(=the_pause_after_a_sync_counts_its_merge_up_to_30_s) |
     test(=the_periodic_check_holds_little_more_than_the_round) |
+    test(=what_a_listing_behind_hides_is_an_edit_alone_and_the_check_finds_it) |
     test(=what_rules_leave_out_goes_the_incremental_way) |
     test(/^with_the_upload_grace_nothing_under_gc_is_ever_refused::/)
 )"""

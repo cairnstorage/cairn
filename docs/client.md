@@ -16,7 +16,8 @@ cairn pause                      # no sync starts until `cairn resume`, through 
 ```
 
 It syncs when something changes here or on the server, and every hour regardless (`--reconcile-secs`), since
-events can be lost. A sync takes what changed alone; once a day (`--full-sync-secs`) one also decides everything the
+events can be lost; on Windows that hourly look at the whole tree goes by what each folder's listing says of its
+files, which spares a hard disk most of its reads. A sync takes what changed alone; once a day (`--full-sync-secs`) one also decides everything the
 full way and takes that answer, and says in its output if the two differed, which is a bug to report. Its output
 says what it did and what it could not do, each thing once, and `cairn status` keeps what this filesystem refused
 (a mode on a file another user owns, say) until it is put right. A paused or failing root keeps being retried, and

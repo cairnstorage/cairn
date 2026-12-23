@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.45 2026-12-23
+
+**Changed:**
+
+- On Windows the daemon's hourly look at the whole tree no longer opens every file. A folder's listing on NTFS
+  holds each file's ID, size and times, and a file whose listing says exactly what Cairn has on record is taken as
+  unchanged; anything else is opened as before, and so are a file with several names and every file in a folder
+  something happened in. On a hard disk, with a tree of 1.3 million entries bigger than the cache keeps, the walk
+  took 10 to 30 minutes of small reads each hour; it needs 69% fewer of them now. The first sync of a daemon, one
+  after the watcher lost track and the daily check still look at every file. A file whose change no event told of
+  and that a program still holds open can wait for its close, or for the daily check.
+
 ## 0.1.44 2026-12-09
 
 **Changed:**

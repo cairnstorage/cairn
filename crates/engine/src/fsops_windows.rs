@@ -38,7 +38,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetVolumeInformationByHandleW, LockFileEx, ReOpenFile, ReadFile, SetFileInformationByHandle,
     WriteFile, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_END_OF_FILE_INFO, FILE_FULL_DIR_INFO,
+    FILE_END_OF_FILE_INFO, FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, DeviceIoControl, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED,
@@ -153,6 +153,8 @@ const FILE_END_OF_FILE_INFO_CLASS: i32 = 6;
 const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
 const FILE_FULL_DIRECTORY_INFO_CLASS: i32 = 14;
 const FILE_FULL_DIRECTORY_RESTART_INFO_CLASS: i32 = 15;
+const FILE_ID_EXTD_DIRECTORY_INFO_CLASS: i32 = 19;
+const FILE_ID_EXTD_DIRECTORY_RESTART_INFO_CLASS: i32 = 20;
 
 const RENAME_REPLACE_IF_EXISTS: u32 = 0x1;
 const RENAME_POSIX_SEMANTICS: u32 = 0x2;
@@ -1461,6 +1463,90 @@ impl Dir {
         Ok(out)
     }
 
+    /// As `list`, each regular file with what the folder's own index says of it, which costs no open and no
+    /// read of the file's record: a folder's index holds a copy of each entry's size, times and ID. NTFS
+    /// brings that copy up to date when a handle that changed the file is closed, and only under the name it
+    /// was opened by, so it can be behind for a file still open or one with other names; and it does not say
+    /// how many names there are, given here as one. So it is only ever a reason to take a file for the one on
+    /// record, never for a changed one (scan.rs `ByListing`). `None` for all else, and for every entry on a
+    /// filesystem that does not answer this class.
+    pub fn list_stats(&self) -> io::Result<Vec<(Vec<u8>, Option<Stat>)>> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u64; 8192];
+        let mut class = FILE_ID_EXTD_DIRECTORY_RESTART_INFO_CLASS;
+        loop {
+            // SAFETY: the buffer is aligned and as long as said; the call fills it with entries.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    raw(self.fd()),
+                    class,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                )
+            };
+            if ok == 0 {
+                let e = last_error();
+                if has_code(&e, &[ERROR_NO_MORE_FILES]) {
+                    break;
+                }
+                if class == FILE_ID_EXTD_DIRECTORY_RESTART_INFO_CLASS && is_invalid(&e) {
+                    return Ok(self.list()?.into_iter().map(|n| (n, None)).collect());
+                }
+                return Err(e);
+            }
+            class = FILE_ID_EXTD_DIRECTORY_INFO_CLASS;
+            let base = buf.as_ptr().cast::<u8>();
+            let mut at = 0usize;
+            loop {
+                // SAFETY: each entry the call wrote starts at an offset it gave, within the buffer, and is
+                // read whole up to its name, whose length it gives.
+                let (entry, name) = unsafe {
+                    let entry = base.add(at).cast::<FILE_ID_EXTD_DIR_INFO>();
+                    let len = (*entry).FileNameLength as usize / 2;
+                    let name_at = base.add(at + offset_of!(FILE_ID_EXTD_DIR_INFO, FileName));
+                    let name = std::slice::from_raw_parts(name_at.cast::<u16>(), len).to_vec();
+                    (&*entry, name)
+                };
+                if name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
+                    out.push((from_wide(&name), self.listed_stat(entry)));
+                }
+                if entry.NextEntryOffset == 0 {
+                    break;
+                }
+                at += entry.NextEntryOffset as usize;
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// What a folder's index says of a regular file, with nothing about it that would be a link.
+    fn listed_stat(&self, e: &FILE_ID_EXTD_DIR_INFO) -> Option<Stat> {
+        if e.FileAttributes & (ATTR_DIRECTORY | ATTR_REPARSE_POINT) != 0 {
+            return None;
+        }
+        // An ID of more than 64 bits is no NTFS file's, and is not what `stat` calls it.
+        let (ino, rest) = e.FileId.Identifier.split_at(8);
+        if rest.iter().any(|b| *b != 0) {
+            return None;
+        }
+        let file_type = FileType::RegularFile;
+        Some(Stat {
+            file_type,
+            mode: mode_of(file_type, e.FileAttributes),
+            uid: 0,
+            gid: 0,
+            dev: self.volume,
+            ino: u64::from_le_bytes(ino.try_into().ok()?),
+            nlink: 1,
+            size: e.EndOfFile as u64,
+            mtime: filetime(e.LastWriteTime),
+            ctime: filetime(e.ChangeTime),
+            btime: Some(filetime(e.CreationTime)),
+            mnt_id: self.volume,
+        })
+    }
+
     /// Entry names, sorted so that a scan is deterministic.
     pub fn list(&self) -> io::Result<Vec<Vec<u8>>> {
         let mut out: Vec<Vec<u8>> = self.entries()?.into_iter().map(|e| e.0).collect();
@@ -1965,6 +2051,60 @@ mod tests {
         write_all_at(fd.as_fd(), b"abc", 0).unwrap();
         assert_eq!(data_runs(fd.as_fd(), 3).unwrap(), vec![(0, 3)]);
         drop(fd);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// What a folder's listing says of a file is what the file says of itself, once whoever changed it has
+    /// closed it; it says nothing of a folder; and of a file with two names it does not say so, which is
+    /// why a walk going by listings looks at those itself.
+    #[test]
+    fn a_listing_says_of_a_closed_file_what_the_file_does() {
+        let (path, d) = temp_root();
+        d.mkdir(b"dir", 0o755).unwrap();
+        for n in 0..300 {
+            std::fs::write(path.join(format!("f{n}")), vec![b'x'; n]).unwrap();
+        }
+        std::fs::write(path.join("f7"), "edited").unwrap();
+        let mut read_only = std::fs::metadata(path.join("f8")).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(path.join("f8"), read_only.clone()).unwrap();
+        let same = |name: &[u8], says: &Stat| {
+            let is = d.stat(name).unwrap();
+            let of = |s: &Stat| (s.dev, s.ino, s.size, s.mtime, s.ctime, s.btime, s.mode);
+            assert_eq!(of(says), of(&is), "{}", String::from_utf8_lossy(name));
+            is.nlink
+        };
+        let listed = d.list_stats().unwrap();
+        let names: Vec<_> = listed.iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names, d.list().unwrap());
+        for (name, says) in &listed {
+            match says {
+                Some(says) => assert_eq!(same(name, says), 1),
+                None => assert_eq!(name, b"dir"),
+            }
+        }
+        // Written and still open, it may be behind; closed, it is not.
+        let find = |name: &[u8]| {
+            let listed = d.list_stats().unwrap();
+            listed
+                .into_iter()
+                .find(|(n, _)| n == name)
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let mut open = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path.join("f9"))
+            .unwrap();
+        std::io::Write::write_all(&mut open, b"more").unwrap();
+        drop(open);
+        same(b"f9", &find(b"f9"));
+        std::fs::hard_link(path.join("f9"), path.join("dir/again")).unwrap();
+        assert_eq!(d.stat(b"f9").unwrap().nlink, 2);
+        assert_eq!(find(b"f9").nlink, 1);
+        read_only.set_readonly(false);
+        std::fs::set_permissions(path.join("f8"), read_only).unwrap();
         std::fs::remove_dir_all(&path).unwrap();
     }
 

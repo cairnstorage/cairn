@@ -1067,6 +1067,8 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
     // When the scan began that the last agreement in this process rests on: the watcher's marks since
     // then are where anything can have changed, if it can be trusted (scope.rs).
     let mut agreed_at: Option<Instant> = None;
+    // The files here with several names, for the walks that go by the folders' listings (scan.rs).
+    let linked = crate::scan::Linked::default();
     let mut last_skips: Vec<cairn_protocol::Skip> = Vec::new();
 
     loop {
@@ -1262,6 +1264,18 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
             Some(w) => crate::sync::Confirm::Watched(w.marks()),
             None => crate::sync::Confirm::Unwatched,
         };
+        // The reconcile finds what the watcher was told nothing of. With a watcher that has kept track, on a
+        // platform whose folders say it, it goes by what they say of each file rather than open every one.
+        let listing = crate::sync::Listing {
+            linked: Some(linked.clone()),
+            go_by: match (watching, agreed_at) {
+                (Some(w), Some(since)) if reconcile && !walk_first => Some(crate::scope::Source {
+                    marks: w.marks(),
+                    since,
+                }),
+                _ => None,
+            },
+        };
         status.waiting = None;
         // To the local API only, while it runs: writing the file twice a sync would be for nobody.
         let progress = Arc::new(crate::progress::Progress::default());
@@ -1274,6 +1288,7 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
                 full_every: Some(opts.full_sync),
                 scope,
                 confirm,
+                listing,
                 progress: Some(progress),
                 ..SyncOptions::default()
             },

@@ -333,7 +333,13 @@ the next sync lists the whole tree. So does every sync while a folder is not wat
 the daemon's first, the reconcile, and the check, in its first round: the rounds that confirm it list what that
 walk found and what the watcher marked since it began, the check's alone the whole tree again. A lost event the kernel says nothing of, as for a write
 through a mapping, delays a change and cannot lose one: the reconcile, a sync an hour whatever wakes it, scans
-the whole tree, and a sync a day checks the ledger the syncs that carry a change rest on against the state and
+the whole tree. On Windows, where looking at a file is an open and, once the cache has dropped it, a read from the
+disk, the reconcile takes a file for the one on record from its folder's listing, which NTFS keeps each file's ID,
+size and times in, where that says exactly what the record does; anything else it looks at itself, and so it does a
+file with several names, as the listing speaks only for the name a change was made by, and every file in a folder
+the watcher marked. A listing can be behind for a file still open, whose close brings it up to date and is an event.
+Every other walk of the whole tree looks at every file: the daemon's first, one after a loss of track, a one-shot
+sync's and the check's. And a sync a day checks the ledger the syncs that carry a change rest on against the state and
 takes up whatever it vouched for wrongly, so whatever both miss, and whatever a ledger gone wrong would have
 hidden, is taken within a day; and an apply checks what it replaces on disk, not in the scan, so what nobody
 saw change is kept beside what arrives. What a sync that listed part of the tree did not see again of what

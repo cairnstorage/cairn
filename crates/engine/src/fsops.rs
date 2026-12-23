@@ -1111,6 +1111,41 @@ impl Dir {
         }
     }
 
+    /// As `list`, with what the folder itself says of each regular file: nothing here, where a folder holds
+    /// names alone. On Windows it is what spares a reconcile an open of every file.
+    pub fn list_stats(&self) -> io::Result<Vec<(Vec<u8>, Option<Stat>)>> {
+        #[cfg(feature = "failpoints")]
+        if let how @ 1.. = cairn_failpoint::tuned("scan.list_stats", 0) {
+            return self.list_stats_as_ntfs(how == 2);
+        }
+        Ok(self.list()?.into_iter().map(|n| (n, None)).collect())
+    }
+
+    /// For the harness: a folder's listing as NTFS gives it, each regular file as it is but for how many
+    /// names it has; or, `behind`, as this process first found it, whatever was done to it since.
+    #[cfg(feature = "failpoints")]
+    fn list_stats_as_ntfs(&self, behind: bool) -> io::Result<Vec<(Vec<u8>, Option<Stat>)>> {
+        use std::sync::Mutex;
+        type First = std::collections::BTreeMap<(u64, u64), Stat>;
+        static FIRST: Mutex<First> = Mutex::new(First::new());
+        let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for name in self.list()? {
+            let now = self.try_stat(&name)?;
+            let says = now
+                .filter(|st| st.file_type == FileType::RegularFile)
+                .map(|st| {
+                    let st = Stat { nlink: 1, ..st };
+                    match behind {
+                        true => first.entry((st.dev, st.ino)).or_insert(st).clone(),
+                        false => st,
+                    }
+                });
+            out.push((name, says));
+        }
+        Ok(out)
+    }
+
     /// Entry names, sorted so that a scan is deterministic.
     pub fn list(&self) -> io::Result<Vec<Vec<u8>>> {
         let mut out = Vec::new();

@@ -465,11 +465,12 @@ fn after_the_watcher_stops_every_sync_lists_the_whole_tree() {
 
 /// An event the kernel never sent, as for a write through a mapping, here by a failpoint: syncs with a
 /// scope, woken by edits elsewhere, do not see it, and the daily check, which lists the whole tree, does.
-/// Then the same with the reconcile.
-#[cfg(target_os = "linux")]
+/// Then the same with the reconcile, and with one that goes by the folders' listings, as on Windows, which
+/// say of the file edited what it is: there, NTFS's own.
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn an_edit_whose_event_was_lost_waits_for_the_check_or_the_reconcile() {
-    for by in ["check", "reconcile"] {
+    for by in ["check", "reconcile", "listings"] {
         let (_sb, _s, a, b) = pair(&format!("scope-lost-{by}"));
         tree(&a, &b, 3, 3);
         a.write("d2/secret", "first");
@@ -480,7 +481,13 @@ fn an_edit_whose_event_was_lost_waits_for_the_check_or_the_reconcile() {
             _ => &["--reconcile-secs", "20", "--full-sync-secs", DAY],
         };
         let started = Instant::now();
-        let da = Daemon::start(&a, args, &[("CAIRN_FP_LOST_EVENT", "secret")]);
+        let steps = a.root.with_extension("steps");
+        let env = [
+            ("CAIRN_FP_LOST_EVENT", "secret"),
+            ("CAIRN_FP_LOG", steps.to_str().unwrap()),
+            ("CAIRN_FP_TUNE", "scan.list_stats=1"),
+        ];
+        let da = Daemon::start(&a, args, &env[..if by == "listings" { 3 } else { 1 }]);
         let db = Daemon::start(&b, &["--reconcile-secs", DAY], &[]);
         da.wait_rest();
         db.wait_rest();
@@ -514,12 +521,69 @@ fn an_edit_whose_event_was_lost_waits_for_the_check_or_the_reconcile() {
             a.write("d1/e/f1", "wakes the sync the check is due at");
         }
         wait_file(&db, &b.path("d2/secret"), b"edited, and no event came");
+        if by == "listings" {
+            assert!(
+                count(&self::steps(&steps), "scan.by_listing") >= 9,
+                "{}",
+                da.log()
+            );
+        }
         if by == "check" {
             wait_for("the check", &da, || {
                 da.log().contains("checked the ledger against the state")
             });
         }
     }
+}
+
+/// The reconcile going by folders' listings that never change once read, further behind than NTFS lets one
+/// be, and events lost: it does not see an edit of a file with one name in a folder where nothing else
+/// changed, which then waits for the daily check, but sees one of a file with two, a new file and a file
+/// gone, and puts nothing older back.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_listing_behind_hides_is_an_edit_alone_and_the_check_finds_it() {
+    let (_sb, _s, a, b) = pair("scope-listing-behind");
+    tree(&a, &b, 3, 3);
+    for f in ["d0/secret", "d1/secret", "d2/secret"] {
+        a.write(f, "first");
+    }
+    std::fs::hard_link(a.path("d1/secret"), a.path("d1/e/secret")).unwrap();
+    a.synced();
+    b.synced();
+    let log = a.root.with_extension("steps");
+    let env = [
+        ("CAIRN_FP_LOST_EVENT", "secret"),
+        ("CAIRN_FP_TUNE", "scan.list_stats=2"),
+        ("CAIRN_FP_LOG", log.to_str().unwrap()),
+    ];
+    let args = ["--reconcile-secs", "5", "--full-sync-secs", "45"];
+    let da = Daemon::start(&a, &args, &env);
+    let db = Daemon::start(&b, &["--reconcile-secs", DAY], &[]);
+    // A reconcile first, so that every listing has been read once and is behind from here on.
+    wait_for("a reconcile going by listings", &da, || {
+        count(&steps(&log), "scan.by_listing") >= 9
+    });
+    db.wait_rest();
+    a.write("d0/secret", "edited, one name");
+    a.write("d1/secret", "edited, two names");
+    a.write("d2/e/secret", "new");
+    std::fs::remove_file(a.path("d2/secret")).unwrap();
+    wait_file(&db, &b.path("d1/secret"), b"edited, two names");
+    wait_file(&db, &b.path("d1/e/secret"), b"edited, two names");
+    wait_file(&db, &b.path("d2/e/secret"), b"new");
+    wait_for("the file gone", &da, || !b.path("d2/secret").exists());
+    let was = b.read("d0/secret");
+    assert!(
+        !da.log().contains("checked the ledger"),
+        "too slow to tell the check from the reconcile before it: {}",
+        da.log()
+    );
+    assert_eq!(was, b"first", "{}", da.log());
+    assert_eq!(a.read("d0/secret"), b"edited, one name");
+    wait_file(&db, &b.path("d0/secret"), b"edited, one name");
+    assert!(da.log().contains("checked the ledger against the state"));
+    assert_eq!(a.read("d0/secret"), b"edited, one name");
 }
 
 /// A root named through the data volume, `/System/Volumes/Data/Users/...`, which `canonicalize` leaves

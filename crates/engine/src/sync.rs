@@ -69,9 +69,37 @@ pub struct SyncOptions {
     /// confirm what the rounds before them did, which needs what moved since that walk began, not
     /// another walk of the tree (`Confirm`).
     pub confirm: Confirm,
+    /// For the daemon: which files have several names, kept from sync to sync, and whether the first walk of
+    /// the whole tree may go by the folders' listings (scan.rs `ByListing`).
+    pub listing: Listing,
     /// Where this sync counts what it does as it goes, for the daemon to show while it runs. Without
     /// one, the sync counts only for its report.
     pub progress: Option<std::sync::Arc<crate::progress::Progress>>,
+}
+
+/// What the daemon gives a sync for `ScanOptions::by_listing`, and takes from it.
+#[derive(Clone, Debug, Default)]
+pub struct Listing {
+    /// `None` outside a daemon, where no walk goes by listings.
+    pub linked: Option<crate::scan::Linked>,
+    /// For the reconcile, with every folder watched: the watcher's marks since the last agreement.
+    pub go_by: Option<crate::scope::Source>,
+}
+
+impl Listing {
+    /// The folders whose files a walk beginning now looks at though it goes by listings; `None` where it is
+    /// to look at every file, as after the watcher lost track.
+    pub(crate) fn marked(&self) -> Option<crate::scope::Folders> {
+        self.linked.as_ref().and(self.go_by.as_ref())?.take()
+    }
+
+    pub(crate) fn by<'a>(
+        &'a self,
+        marked: Option<&'a crate::scope::Folders>,
+    ) -> Option<crate::scan::ByListing<'a>> {
+        let (linked, marked) = (self.linked.as_ref()?, marked?);
+        Some(crate::scan::ByListing { linked, marked })
+    }
 }
 
 /// How a round after one that walked the whole tree takes the rest of it from that walk. Either way it
@@ -384,7 +412,12 @@ fn scan_stable(
     date: &str,
     events: &mut Vec<String>,
     kept_edits: &mut u64,
-    scope: Option<(&crate::scan::Scope<'_>, std::time::Instant)>,
+    scope: Option<&crate::scan::Scope<'_>>,
+    (linked, by_listing): (
+        Option<&crate::scan::Linked>,
+        Option<crate::scan::ByListing<'_>>,
+    ),
+    started: Option<std::time::Instant>,
 ) -> Result<Option<ScanResult>> {
     let prefix = root.temp_prefix();
     let on_its_way: Vec<(Content, Vec<Name>)> = root
@@ -404,12 +437,14 @@ fn scan_stable(
         arriving: &on_its_way,
         excluded,
         probe: false,
-        scope: scope.map(|(s, _)| s),
-        started: scope.map(|(_, t)| t),
+        scope,
+        started,
         sieve,
         keep_all,
         digest,
         discard: false,
+        by_listing,
+        linked,
     };
     let scan = |dir: &crate::fsops::Dir, opts: &ScanOptions<'_>| match opts.scope {
         Some(_) => crate::scan::scan_scoped(dir, opts),
@@ -1980,6 +2015,7 @@ fn sync_full(
                 first,
                 (check, again),
                 (scope.as_ref(), &widened),
+                &opts.listing,
                 (read_only, opts.allow_mass_delete, opts.dry_run),
                 &mut read_now,
             )? {
@@ -2173,6 +2209,8 @@ fn sync_full(
                     &date,
                     &mut report.events,
                     &mut report.conflicts,
+                    None,
+                    (opts.listing.linked.as_ref(), None),
                     None,
                 )?
                 .ok_or_else(|| anyhow!("a scan given the whole tree came back without one"))?
@@ -2994,6 +3032,7 @@ fn incremental_head(
     first: bool,
     (check, again): (bool, bool),
     (scope, widened): (Option<&crate::scope::Source>, &crate::scope::Folders),
+    listing: &Listing,
     (read_only, allow_mass_delete, dry_run): (bool, bool, bool),
     read_now: &mut ReadThisRound,
 ) -> Result<std::result::Result<Ready, Declined>> {
@@ -3157,6 +3196,12 @@ fn incremental_head(
         if scoped.is_some() {
             hit("sync.scoped");
         }
+        // The reconcile's own walk may go by the folders' listings: not a rebuild's or the check's, nor one
+        // that a later round, or a scope that would not do, came to.
+        let marked = (report.rounds == 1 && scope.is_none() && !rebuilding && !checking)
+            .then(|| listing.marked())
+            .flatten();
+        let by_listing = listing.by(marked.as_ref());
         // What the ledger accounts for is kept as the object it is, not whole; in a rebuild, where the
         // ledger is not the state's word, what the rows account for. The check judges the state
         // against the ledger the walk was sorted by.
@@ -3195,7 +3240,10 @@ fn incremental_head(
             date,
             &mut report.events,
             &mut report.conflicts,
-            scoped.as_ref().map(|s| (s, scan_started)),
+            scoped.as_ref(),
+            (listing.linked.as_ref(), by_listing),
+            // What the marks taken above do not say, as it came later, is the next sync's.
+            (scoped.is_some() || by_listing.is_some()).then_some(scan_started),
         )?;
         let Some(scanned) = scanned else {
             return Ok(Err(Declined::Whole(

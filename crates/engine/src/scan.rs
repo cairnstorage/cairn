@@ -469,6 +469,46 @@ impl At<'_> {
     };
 }
 
+/// What a walk that looked at every file leaves for later ones that go by the folders' listings, which do not
+/// say how many names a file has and speak only for the one a change was made by.
+#[derive(Clone, Debug, Default)]
+pub struct Names {
+    /// The files found with several names since, by device and inode.
+    several: std::collections::HashSet<(u64, u64)>,
+    /// What that walk could not look at, a file by its folder, whose files may be such too.
+    unseen: crate::scope::Folders,
+}
+
+/// That, kept by the daemon from sync to sync: `None` until a walk has looked at every file, and again past
+/// `MAX_LINKED`, so that an idle daemon does not hold millions.
+pub type Linked = std::sync::Arc<std::sync::Mutex<Option<Names>>>;
+
+/// The most files with several names kept in mind, some 8 MB.
+const MAX_LINKED: usize = 1 << 18;
+
+fn linked_of(l: &Linked) -> std::sync::MutexGuard<'_, Option<Names>> {
+    l.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether what is in this folder is to be looked at itself, by the folders given.
+fn is_marked(marked: &crate::scope::Folders, path: &[Name]) -> bool {
+    marked.contains_key(path) || (0..path.len()).any(|n| marked.get(&path[..n]) == Some(&true))
+}
+
+/// What a walk of the whole tree goes by to take a file for the one on record from its folder's listing alone
+/// (`Dir::list_stats`), where that says exactly what the record does: the daemon's reconcile, on Windows, where
+/// looking at each file is an open and, once the cache has dropped it, a read from the disk. A listing can be
+/// behind for a file still open, so what is in a folder the watcher marked is looked at itself, and so is a
+/// file with several names. What is missed even so is a change no event told of to a file that is still
+/// open, and waits as a write through a mapping does: for its close or the daily check, which looks at every
+/// file.
+#[derive(Clone, Copy)]
+pub struct ByListing<'a> {
+    pub linked: &'a Linked,
+    /// The folders something happened in since the last agreement, and whether all under each counts.
+    pub marked: &'a crate::scope::Folders,
+}
+
 pub struct ScanOptions<'a> {
     pub temp_prefix: &'a [u8],
     pub accounts: &'a Accounts,
@@ -494,6 +534,10 @@ pub struct ScanOptions<'a> {
     pub digest: bool,
     /// Keep no node but what more names may come to: for a scan that is its digest alone.
     pub discard: bool,
+    /// Go by the folders' listings for files that are as on record, not looking at each.
+    pub by_listing: Option<ByListing<'a>>,
+    /// Where to keep which files have several names, for a later walk that goes by listings.
+    pub linked: Option<&'a Linked>,
 }
 
 pub fn fingerprint(st: &Stat) -> Fingerprint {
@@ -602,6 +646,11 @@ struct Walk<'a> {
     all: Option<Vec<Option<Scanned>>>,
     digest: Option<crate::steady::Stream>,
     linked: HashMap<(u64, u64), usize>,
+    /// Every file found with several names, those given up on too, for `ScanOptions::linked`.
+    several: std::collections::HashSet<(u64, u64)>,
+    /// Where it goes by listings: the files that had several names when it began, and the folders whose
+    /// files it looks at all the same, those marked and those no walk has.
+    names: Option<Names>,
     skips: Vec<Skip>,
     unobserved: Vec<Vec<Name>>,
     refused: Vec<Vec<Name>>,
@@ -896,7 +945,14 @@ impl Walk<'_> {
             self.listed.insert(path.clone());
         }
         let is_root = path.is_empty();
-        let listed = dir.stat_self().and_then(|st| Ok((st, dir.list()?)));
+        let by_listing = self.by_listing(path);
+        let listed = dir.stat_self().and_then(|st| {
+            let names = match by_listing {
+                true => dir.list_stats()?,
+                false => dir.list()?.into_iter().map(|n| (n, None)).collect(),
+            };
+            Ok((st, names))
+        });
         let (st, names) = match listed {
             Ok(v) => v,
             Err(e) => {
@@ -908,7 +964,7 @@ impl Walk<'_> {
         };
         let mut removed_temp = false;
         let mut entries = Vec::with_capacity(names.len());
-        for raw in names {
+        for (raw, says) in names {
             if is_root && raw == STATE_DIR {
                 continue;
             }
@@ -937,13 +993,13 @@ impl Walk<'_> {
                 continue;
             }
             match Name::new(raw) {
-                Ok(name) => entries.push(name),
+                Ok(name) => entries.push((name, says)),
                 Err(e) => self.skip(path, SkipKind::ReadError, Some(e.to_string())),
             }
         }
         if let (Some(t), false) = (at.trie, at.whole) {
             for name in t.children.keys() {
-                if !entries.contains(name) && dir.stat(name.as_bytes()).is_ok() {
+                if !entries.iter().any(|(n, _)| n == name) && dir.stat(name.as_bytes()).is_ok() {
                     self.scope_missed = true;
                 }
             }
@@ -957,23 +1013,56 @@ impl Walk<'_> {
         let folder = self.open.last().map_or(ROOT_FOLDER, |o| o.folder);
         self.dirs
             .push((folder, (st.dev, st.ino), st.mtime, st.ctime));
-        for name in entries {
+        for (name, says) in entries {
             if self.stopped {
                 break;
             }
             path.push(name);
-            self.entry(dir, path, st_mnt, at);
+            self.entry(dir, path, st_mnt, at, says);
             path.pop();
         }
         true
     }
 
-    fn entry(&mut self, dir: &Dir, path: &mut Vec<Name>, parent_mnt: u64, at: At<'_>) {
+    /// Whether files in this folder may be taken for those on record from its listing.
+    fn by_listing(&self, path: &[Name]) -> bool {
+        self.names
+            .as_ref()
+            .is_some_and(|n| !is_marked(&n.unseen, path))
+    }
+
+    /// Whether what a folder's listing says of a file is all there is to know of it: exactly what is on
+    /// record, of a file with one name.
+    fn is_on_record(&self, says: &Stat) -> bool {
+        let inode = (says.dev, says.ino);
+        let linked = |n: &Names| n.several.contains(&inode);
+        !self.names.as_ref().is_none_or(linked)
+            && !self.several.contains(&inode)
+            && self
+                .opts
+                .rows
+                .known(&inode)
+                .is_some_and(|row| row.vouches_for(&fingerprint(says)))
+    }
+
+    /// `says`: what the folder's listing says of it, where the walk may go by that.
+    fn entry(
+        &mut self,
+        dir: &Dir,
+        path: &mut Vec<Name>,
+        parent_mnt: u64,
+        at: At<'_>,
+        says: Option<Stat>,
+    ) {
         let name = path.last().expect("an entry has a name").clone();
         let raw = name.as_bytes();
         self.current_inode = None;
         crate::progress::entry();
-        let st = match dir.stat(raw) {
+        let on_record = says.filter(|st| self.is_on_record(st));
+        if on_record.is_some() {
+            hit("scan.by_listing");
+        }
+        let st = match on_record.map_or_else(|| dir.stat(raw), Ok) {
             Ok(st) => st,
             Err(e) if is_not_found(&e) => {
                 return self.unobservable(path, SkipKind::VanishedDuringScan, None);
@@ -1012,10 +1101,41 @@ impl Walk<'_> {
         }
     }
 
+    /// What this walk found with several names, kept for the next that goes by listings: all there are,
+    /// after one that looked at every file, and otherwise added to those.
+    fn keep_linked(&mut self) {
+        let Some(kept) = self.opts.linked else {
+            return;
+        };
+        let several = std::mem::take(&mut self.several);
+        let looked_at_all =
+            self.opts.scope.is_none() && self.opts.by_listing.is_none() && !self.stopped;
+        let mut kept = linked_of(kept);
+        if looked_at_all {
+            let mut unseen = crate::scope::Folders::new();
+            for path in self.unobserved.iter().chain(&self.unlisted) {
+                // A folder, with all under it, or a file, which is in the one above.
+                unseen.insert(path.clone(), true);
+                if let Some((_, above)) = path.split_last() {
+                    unseen.entry(above.to_vec()).or_insert(false);
+                }
+            }
+            *kept = Some(Names { several, unseen });
+        } else if let Some(names) = &mut *kept {
+            names.several.extend(several);
+        }
+        if (kept.as_ref()).is_some_and(|n| n.several.len() + n.unseen.len() > MAX_LINKED) {
+            *kept = None;
+        }
+    }
+
     /// The second and later names of an inode join the first.
     fn seen_link(&mut self, path: &[Name], st: &Stat) -> bool {
         if st.nlink < 2 {
             return false;
+        }
+        if self.opts.linked.is_some() {
+            self.several.insert((st.dev, st.ino));
         }
         match self.linked.get(&(st.dev, st.ino)) {
             Some(&i) => {
@@ -1378,7 +1498,7 @@ impl Walk<'_> {
         self.enter(folder);
         for name in &except {
             path.push(name.clone());
-            self.entry(&child, path, st.mnt_id, at);
+            self.entry(&child, path, st.mnt_id, at, None);
             path.pop();
         }
         self.leave(Some(&node));
@@ -1611,6 +1731,8 @@ pub fn scan(root: &Dir, opts: &ScanOptions<'_>) -> std::io::Result<ScanResult> {
         all: opts.keep_all.then(Vec::new),
         digest: opts.digest.then(crate::steady::Stream::new),
         linked: HashMap::new(),
+        several: Default::default(),
+        names: None,
         skips: Vec::new(),
         unobserved: Vec::new(),
         refused: Vec::new(),
@@ -1631,6 +1753,21 @@ pub fn scan(root: &Dir, opts: &ScanOptions<'_>) -> std::io::Result<ScanResult> {
         hidden_excluded: 0,
         scope_missed: false,
     };
+    if let Some(b) = &opts.by_listing {
+        // Taken out of its lock, which the walk takes again at its end.
+        let names = linked_of(b.linked).clone();
+        let Some(mut names) = names else {
+            let looking = ScanOptions {
+                by_listing: None,
+                ..*opts
+            };
+            return scan(root, &looking);
+        };
+        for (path, whole) in b.marked {
+            *names.unseen.entry(path.clone()).or_insert(false) |= whole;
+        }
+        walk.names = Some(names);
+    }
     let st = root.stat_self()?;
     let mut path = Vec::new();
     let trie = opts.scope.map(|s| Trie::of(s.list));
@@ -1655,7 +1792,18 @@ pub fn scan(root: &Dir, opts: &ScanOptions<'_>) -> std::io::Result<ScanResult> {
         };
         return scan(root, &whole);
     }
+    // A file taken by its listing for one with a single name, then found at another: all looked at.
+    if opts.by_listing.is_some() && walk.inode_twice.is_some() {
+        hit("scan.by_listing.twice");
+        let looking = ScanOptions {
+            by_listing: None,
+            started: Some(started),
+            ..*opts
+        };
+        return scan(root, &looking);
+    }
     hit("scan.done");
+    walk.keep_linked();
     // A probe that stopped says nothing more, and is not worth the second look.
     let unstable = !walk.stopped && !walk.dirs_unchanged(root);
     // Every name of a hard link is found by now.
@@ -1764,4 +1912,89 @@ pub fn scan_scoped(root: &Dir, opts: &ScanOptions<'_>) -> std::io::Result<ScanRe
         result = scan(root, &opts)?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(p: &str) -> Vec<Name> {
+        p.split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| Name::new(s.as_bytes().to_vec()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_marked_folder_and_all_under_one_marked_whole_are_looked_at() {
+        let marked = crate::scope::Folders::from([(names("a/b"), false), (names("c"), true)]);
+        for (path, looked_at) in [
+            ("", false),
+            ("a", false),
+            ("a/b", true),
+            ("a/b/d", false),
+            ("c", true),
+            ("c/d/e", true),
+            ("cc", false),
+        ] {
+            assert_eq!(is_marked(&marked, &names(path)), looked_at, "{path}");
+        }
+        // The root marked is the root alone; marked whole, everything.
+        for whole in [false, true] {
+            let marked = crate::scope::Folders::from([(Vec::new(), whole)]);
+            assert!(is_marked(&marked, &[]));
+            assert_eq!(is_marked(&marked, &names("a/b")), whole);
+        }
+    }
+
+    /// A walk asked to go by listings before any has looked at every file looks at them all, and leaves what
+    /// the next needs: the files with several names, those of a walk of a part added to them.
+    #[test]
+    fn the_first_walk_looks_at_every_file_and_keeps_those_with_several_names() {
+        let path = std::env::temp_dir().join(format!("cairn-scan-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(path.join("d")).unwrap();
+        for f in ["one", "two", "d/three"] {
+            std::fs::write(path.join(f), f).unwrap();
+        }
+        std::fs::hard_link(path.join("two"), path.join("d/again")).unwrap();
+        let root = Dir::open_root(&path).unwrap();
+        let (linked, marked) = (Linked::default(), crate::scope::Folders::new());
+        let (accounts, rows) = (Accounts::load(), HashMap::<(u64, u64), Known>::new());
+        let walk = || {
+            let by_listing = Some(ByListing {
+                linked: &linked,
+                marked: &marked,
+            });
+            let opts = ScanOptions {
+                temp_prefix: b".cairn-tmp-",
+                accounts: &accounts,
+                rows: &rows,
+                remove_own_temps: false,
+                arriving: &[],
+                excluded: &|_, _| false,
+                probe: false,
+                scope: None,
+                started: None,
+                sieve: None,
+                keep_all: false,
+                digest: false,
+                discard: false,
+                by_listing,
+                linked: Some(&linked),
+            };
+            let found = scan(&root, &opts).unwrap();
+            assert_eq!(found.inode_twice, None);
+            found.nodes.iter().map(|n| n.paths.len()).sum::<usize>()
+        };
+        let inode = |f: &[u8]| root.stat(f).map(|s| (s.dev, s.ino)).unwrap();
+        assert_eq!(walk(), 5);
+        let kept = linked_of(&linked).clone().unwrap();
+        assert_eq!(kept.several, [inode(b"two")].into());
+        assert!(kept.unseen.is_empty());
+        std::fs::hard_link(path.join("one"), path.join("d/also")).unwrap();
+        assert_eq!(walk(), 6);
+        let kept = linked_of(&linked).clone().unwrap();
+        assert_eq!(kept.several, [inode(b"one"), inode(b"two")].into());
+        std::fs::remove_dir_all(&path).unwrap();
+    }
 }

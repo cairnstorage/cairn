@@ -446,6 +446,9 @@ pub fn try_fast(
     // What the full scan leaves out but without the trees: the digest holds each entry it was asked
     // about, with what it decides by, so where the two would differ this one sees another tree.
     let excluded = |path: &[Name], st: &crate::fsops::Stat| selection.leaves_out_roughly(path, st);
+    let scan_started = Instant::now();
+    let marked = opts.listing.marked();
+    let by_listing = opts.listing.by(marked.as_ref());
     let opts = ScanOptions {
         temp_prefix: prefix.as_bytes(),
         accounts,
@@ -455,13 +458,14 @@ pub fn try_fast(
         excluded: &excluded,
         probe: true,
         scope: None,
-        started: None,
+        started: by_listing.is_some().then_some(scan_started),
         sieve: None,
         keep_all: false,
         digest: true,
         discard: true,
+        by_listing,
+        linked: opts.listing.linked.as_ref(),
     };
-    let scan_started = Instant::now();
     let result = scan(&root.dir, &opts)?;
     let scan_time = scan_started.elapsed();
     if result.stopped || result.unstable {

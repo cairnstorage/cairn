@@ -113,6 +113,9 @@ impl Inner {
             }
             return false;
         }
+        if (parts.last()).is_some_and(|raw| cairn_failpoint::event_lost(raw)) {
+            return false;
+        }
         let names: Result<Vec<Name>, _> = parts.into_iter().map(Name::new).collect();
         // Where it happened, for the daemon's syncs, whatever decides below that it wakes nothing.
         crate::scope::mark_rdcw(
