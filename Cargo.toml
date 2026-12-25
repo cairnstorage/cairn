@@ -39,6 +39,11 @@ codegen-units = 4
 panic = "abort"
 strip = true
 
+# Line numbers and no more in the tests' builds, all that a backtrace needs: with the full debug info one build of
+# the tests was 12 GB, and is 5. For a debugger, CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
 # The dependencies (SQLite, compression, TLS, serde) optimized in the tests' builds, and so in the cairn
 # processes the failure tests start: `ci.sh --quick` went from 64 s to 57 s of tests. Cairn's own crates
 # stay unoptimized, with their debug assertions.
