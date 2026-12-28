@@ -1,7 +1,11 @@
 # The Windows half of a release, on Windows: cairn.exe and cairn-tray.exe built, each signed with
 # Authenticode by CAIRN_SIGN_COMMAND, a script given the file's path, and copied to dist\ for updates as
 #   cairn-<version>-windows-x86_64.exe and cairn-<version>-windows-x86_64-tray.exe,
-# named as release.sh names its files; installed, they are cairn.exe and cairn-tray.exe. Before them, the DLL
+# named as release.sh names its files; installed, they are cairn.exe and cairn-tray.exe. A third, cairn.exe
+# for Windows 7 and Server 2008 R2, is cairn-<version>-windows7-x86_64.exe: Rust's std for Windows calls
+# what only Windows 8 and later have, so it is built for the tier-3 target x86_64-win7-windows-msvc, whose std
+# is compiled from source (nightly with rust-src), with the C runtime linked in, as those systems may not have
+# it; it carries no Explorer handler, and no tray is built for them. Before them, the DLL
 # of Explorer's badges (crates/explorer), built and signed, for cairn.exe to carry (crates/cli/build.rs):
 # `cairn explorer on` writes it out, and Explorer loads it, so it is signed as the programs are.
 # The signature is what keeps SmartScreen and antivirus from taking a program that downloads and replaces
@@ -46,13 +50,22 @@ Push-Location tray
 cargo build --release --locked --bin cairn-tray
 if ($LASTEXITCODE) { throw 'cargo build of the tray failed' }
 Pop-Location
+$win7 = 'x86_64-win7-windows-msvc'
+$rustflags = $env:RUSTFLAGS
+$env:RUSTFLAGS = "$rustflags -C target-feature=+crt-static"
+Remove-Item Env:CAIRN_EXPLORER_DLL
+cargo +nightly build -Z build-std=std,panic_abort --target $win7 --release --locked -p cairn-cli
+if ($LASTEXITCODE) { throw 'cargo build for Windows 7 failed (it needs: rustup toolchain install nightly --component rust-src)' }
+$env:RUSTFLAGS = $rustflags
 New-Item -ItemType Directory -Force dist | Out-Null
-foreach ($p in @(@('cairn', '', 'target\release\cairn.exe'), @('cairn-tray', '-tray', 'tray\target\release\cairn-tray.exe'))) {
-    $name, $program, $built = $p
+foreach ($p in @(@('cairn', 'windows-x86_64', 'target\release\cairn.exe'),
+                 @('cairn-tray', 'windows-x86_64-tray', 'tray\target\release\cairn-tray.exe'),
+                 @('cairn', 'windows7-x86_64', "target\$win7\release\cairn.exe"))) {
+    $name, $platform, $built = $p
     if (Select-String -Path $built -Pattern 'CAIRN_FP_' -SimpleMatch -Quiet) { throw "$name was built with failpoints" }
     $said = (& $built --version | Out-String).Trim()
     if ($said -ne "$name $version") { throw "$built --version said '$said'" }
-    $out = "dist\cairn-$version-windows-x86_64$program.exe"
+    $out = "dist\cairn-$version-$platform.exe"
     Copy-Item -Force $built $out
     Sign $out
     Get-Item $out | Format-Table -AutoSize Name, Length

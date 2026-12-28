@@ -2,6 +2,7 @@
 # Sign dist/update.json, what every installed Cairn checks before it takes the release, from the release's
 # files in dist/ for this version, as release.sh, release-macos.sh and release-windows.ps1 name them:
 #   cairn-<v>-linux-x86_64, cairn-<v>-linux-aarch64, cairn-<v>-windows-x86_64.exe, cairn-<v>-windows-x86_64-tray.exe,
+#   cairn-<v>-windows7-x86_64.exe (Windows 7 and Server 2008 R2),
 #   cairn-<v>-macos-<arch>.app.tar.gz and cairn-<v>-macos-<arch>-tray.app.tar.gz, arch universal,
 #   aarch64 or x86_64.
 # An installed copy finds its file by program and platform, never by name, and installs it under its own.
@@ -28,6 +29,7 @@ add cairn:linux-x86_64:binary "cairn-$version-linux-x86_64"
 add cairn:linux-aarch64:binary "cairn-$version-linux-aarch64"
 add cairn:windows-x86_64:binary "cairn-$version-windows-x86_64.exe"
 add cairn-tray:windows-x86_64:binary "cairn-$version-windows-x86_64-tray.exe"
+add cairn:windows7-x86_64:binary "cairn-$version-windows7-x86_64.exe"
 for arch in universal aarch64 x86_64; do
     add "cairn:macos-$arch:app" "cairn-$version-macos-$arch.app.tar.gz"
     add "cairn-tray:macos-$arch:app" "cairn-$version-macos-$arch-tray.app.tar.gz"

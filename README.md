@@ -7,15 +7,15 @@ every version; clients sync a real filesystem. Files only: no groupware, no app 
 This README is the way in: read it first, to try Cairn, use the phone apps or build it. The client day to day,
 the server's users and web interface, macOS and Windows, and the comparison each have a doc listed under Docs.
 
-**Status: 0.1.45, early.** Clients for Linux x86_64 and aarch64, macOS and Windows, with only Linux in CI; the
-server on Linux. Users with folders of their own and shared ones, read-only or not; a web interface in the server
-with shares of any file or folder and public links, passwords, devices paired by a code, thumbnails, resumable
-uploads and each folder's retention; on Windows each file's state on its icon in Explorer; and phone apps for
-iPhone and Android, in neither store yet (the iPhone's built from source, Android's APK among each release's
-files), that back up photos and videos and open the server's files on demand. It has been through a harsh failure
-harness and syncs real trees, but has not yet passed its test of weeks on them with no silent loss, so keep
-another copy of anything you put through it. [CHANGELOG.md](CHANGELOG.md) says what is and is not there, and
-[PLAN.md](PLAN.md) where it is going.
+**Status: 0.1.45, early.** Clients for Linux x86_64 and aarch64, macOS and Windows, and without a tray for
+Windows 7 and Server 2008 R2, with only Linux in CI; the server on Linux. Users with folders of their own and
+shared ones, read-only or not; a web interface in the server with shares of any file or folder and public links,
+passwords, devices paired by a code, thumbnails, resumable uploads and each folder's retention; on Windows each
+file's state on its icon in Explorer; and phone apps for iPhone and Android, in neither store yet (the iPhone's
+built from source, Android's APK among each release's files), that back up photos and videos and open the
+server's files on demand. It has been through a harsh failure harness and syncs real trees, but has not yet
+passed its test of weeks on them with no silent loss, so keep another copy of anything you put through it.
+[CHANGELOG.md](CHANGELOG.md) says what is and is not there, and [PLAN.md](PLAN.md) where it is going.
 
 ## Cairn vs Nextcloud vs Seafile vs Syncthing
 

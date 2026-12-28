@@ -55,8 +55,8 @@ pub struct Release {
 pub struct ReleaseFile {
     /// `cairn` (the CLI and daemon) or `cairn-tray`.
     pub program: String,
-    /// `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `macos-universal`, `windows-x86_64`, ...:
-    /// [`platform`] of the build that is to take it.
+    /// `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `macos-universal`, `windows-x86_64`,
+    /// `windows7-x86_64`, ...: [`platform`] of the build that is to take it.
     pub platform: String,
     pub form: Form,
     /// Absolute, or relative to the URL of `update.json`.
@@ -77,9 +77,16 @@ pub enum Form {
     App,
 }
 
-/// The platform this build runs on, as [`ReleaseFile::platform`] names it.
+/// The platform this build runs on, as [`ReleaseFile::platform`] names it. A build for Windows 7 and
+/// Server 2008 R2 (Rust's `win7` targets) is `windows7-<arch>`: the Windows build calls what only later
+/// Windows has and would not start there, so neither takes the other's file.
 pub fn platform() -> String {
-    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    let os = if cfg!(target_vendor = "win7") {
+        "windows7"
+    } else {
+        std::env::consts::OS
+    };
+    format!("{}-{}", os, std::env::consts::ARCH)
 }
 
 /// Whether a file for `file` serves this platform: its own, or on macOS a universal build.

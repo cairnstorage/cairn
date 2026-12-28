@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**Added:**
+
+- Windows 7 and Server 2008 R2: a release has `cairn-<version>-windows7-x86_64.exe`, the client built for Rust's
+  `x86_64-win7-windows-msvc` target, as the Windows build calls what only Windows 8 and later have and did not start
+  there. It is the one-shot CLI and the daemon, with no tray and no Explorer badges, and it updates itself to the
+  next such build: the update feed names its platform `windows7-x86_64`, and a copy on Windows 10 or 11 never takes
+  it, nor a copy on Windows 7 the other.
+
 ## 0.1.45 2026-12-23
 
 **Changed:**

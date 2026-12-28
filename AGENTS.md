@@ -7,7 +7,7 @@ platform.
 
 **Status: 0.1.45 released on cairn.storage and GitHub, milestones 0 to 2 done, and the harness runs in CI.**
 Linux, on x86_64 and since 0.1.26 aarch64 a one-shot CLI and a daemon; the same on macOS and Windows with a tray, ahead of milestone 7 and not in
-CI; each installed copy updates itself from signed releases, from cairn.storage, or GitHub when it does not answer. Users, tokens and per-folder read, write and manage
+CI, and without a tray on Windows 7 and Server 2008 R2; each installed copy updates itself from signed releases, from cairn.storage, or GitHub when it does not answer. Users, tokens and per-folder read, write and manage
 access, ahead of milestone 5 came in 0.1.12 the web interface, ahead of milestone 6 (browsing, uploads,
 history, recently deleted, members, shares with users and public links, signing in from a device), came in
 0.1.14 Explorer's badges, each entry's state on its icon on Windows, in 0.1.25 an iPhone app, ahead of

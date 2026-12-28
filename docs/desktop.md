@@ -95,3 +95,13 @@ A cairn.exe that carries Explorer's handler is built after it, as scripts/releas
 --profile explorer -p cairn-explorer`, then the build of cairn-cli with `CAIRN_EXPLORER_DLL` set to the full path
 of `target\explorer\cairn_explorer.dll`, or of the signed copy a release makes of it. `cairn explorer on --dll
 <that file>` takes one without rebuilding.
+
+Windows 7 and Server 2008 R2 do not start that build. For them a release has `cairn-<version>-windows7-x86_64.exe`,
+the same cairn.exe built for Rust's `x86_64-win7-windows-msvc` target with the C runtime linked in, with no tray and
+no Explorer badges; installed as `cairn.exe`, it updates itself to the next such build. Building it needs nightly
+Rust with its source (`rustup toolchain install nightly --component rust-src`):
+
+```powershell
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+cargo +nightly build -Z build-std=std,panic_abort --target x86_64-win7-windows-msvc --release --locked -p cairn-cli
+```
