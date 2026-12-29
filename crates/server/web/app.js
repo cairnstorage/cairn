@@ -353,9 +353,9 @@ function toBase64(bytes) {
 /** Why a name cannot be one, or null. The server refuses the same, and `.cairn` in a folder's root. */
 function nameProblem(name) {
   if (!name) return 'A name cannot be empty.';
-  if (name.includes('/')) return 'A name cannot hold “/”.';
+  if (name.includes('/')) return 'A name cannot hold "/".';
   if (name.includes('\0')) return 'A name cannot hold a NUL character.';
-  if (name === '.' || name === '..') return `“${name}” cannot be a name.`;
+  if (name === '.' || name === '..') return `"${name}" cannot be a name.`;
   if (utf8.encode(name).length > 1024) return 'That name is longer than 1024 bytes.';
   return null;
 }
@@ -1118,12 +1118,12 @@ async function newFolder(ctx) {
   const name = await promptName('New folder', '', 'Create');
   if (name === null) return;
   await api.post(`${ctx.view.base}/mkdir`, { parent: ctx.listing.dir.object, name: wireName(name) });
-  toast(`Made the folder “${name}”.`);
+  toast(`Made the folder "${name}".`);
   refresh();
 }
 
 async function renameItem(ctx, e) {
-  const name = await promptName(`Rename “${e.display}”`, e.display, 'Rename');
+  const name = await promptName(`Rename "${e.display}"`, e.display, 'Rename');
   if (name === null || name === e.display.normalize('NFC')) return;
   const parent = ctx.listing.dir.object;
   await api.post(`${ctx.view.base}/move`, {
@@ -1154,7 +1154,7 @@ async function moveItems(ctx, items) {
       report(new UserError(`${e.display}: ${err.message}`));
     }
   }
-  if (moved) toast(`Moved ${moved === 1 ? `“${items[0].display}”` : plural(moved, 'item')} to “${target.display}”.`);
+  if (moved) toast(`Moved ${moved === 1 ? `"${items[0].display}"` : plural(moved, 'item')} to "${target.display}".`);
   refresh();
 }
 
@@ -1202,7 +1202,7 @@ function pickFolder(view, start, moving) {
 async function deleteItems(ctx, items) {
   const one = items.length === 1 ? items[0] : null;
   let message = one
-    ? (one.kind === 'dir' ? `“${one.display}” and everything in it will be deleted.` : `“${one.display}” will be deleted.`)
+    ? (one.kind === 'dir' ? `"${one.display}" and everything in it will be deleted.` : `"${one.display}" will be deleted.`)
     : `${items.length} items will be deleted, each folder with everything in it.`;
   if (ctx.view.kind === 'ns') message += ' Recently deleted lists it, and brings it back.';
   const ok = await confirmDialog(one ? 'Delete' : `Delete ${items.length} items`, message, { ok: 'Delete', danger: true });
@@ -1220,7 +1220,7 @@ async function deleteItems(ctx, items) {
   }
   refresh();
   if (!gone.length) return;
-  const text = gone.length === 1 ? `Deleted “${gone[0].display}”.` : `Deleted ${gone.length} items.`;
+  const text = gone.length === 1 ? `Deleted "${gone[0].display}".` : `Deleted ${gone.length} items.`;
   const undo = ctx.view.kind === 'ns'
     ? { label: 'Undo', run: () => undelete(ctx.view.ns, [...new Set(gone.map((e) => e.object))]) }
     : null;
@@ -1238,7 +1238,7 @@ function restoredText(items) {
   if (items.length === 1) {
     const it = items[0];
     const where = pathText(it.path);
-    return `Brought back “${it.display}”${where ? ` as ${where}` : ''}${it.renamed ? ', under a new name as its own was taken' : ''}.`;
+    return `Brought back "${it.display}"${where ? ` as ${where}` : ''}${it.renamed ? ', under a new name as its own was taken' : ''}.`;
   }
   const renamed = items.filter((it) => it.renamed).length;
   return `Brought back ${plural(items.length, 'item')}${renamed ? `, ${renamed} under a new name as theirs was taken` : ''}.`;
@@ -1418,7 +1418,7 @@ function fileView(view, item, path, access, expires) {
 
 async function openHistory(view, item, access, onChange) {
   const box = h('div', { class: 'history' }, loading());
-  dialog({ title: `History of “${item.display}”`, body: box, wide: true });
+  dialog({ title: `History of "${item.display}"`, body: box, wide: true });
   const canWrite = atLeast(access || 'read', 'write');
   const load = async () => {
     const r = await api.get(`${view.base}/history/${enc(item.object)}`);
@@ -1712,7 +1712,7 @@ async function ensureDir(view, parent, name, cache) {
       if (!found) throw e;
     }
   }
-  if (found.kind !== 'dir') throw new UserError(`“${name}” is already here, and is not a folder.`);
+  if (found.kind !== 'dir') throw new UserError(`"${name}" is already here, and is not a folder.`);
   cache.dirs.set(key, found.object);
   return found.object;
 }
@@ -1732,7 +1732,7 @@ async function freeName(view, parent, name, cache) {
     const candidate = `${stem} (${n})${ext}`;
     if (!taken.has(candidate.normalize('NFC'))) return candidate;
   }
-  throw new UserError(`No free name like “${name}” is left.`);
+  throw new UserError(`No free name like "${name}" is left.`);
 }
 
 function conflictDialog(name, existing, left) {
@@ -1744,9 +1744,9 @@ function conflictDialog(name, existing, left) {
     const d = dialog({
       title: 'Already here',
       body: [
-        h('p', {}, '“', h('strong', { text: name }), isFile
-          ? '” is already in this folder. Replace it with the one being uploaded, which keeps what is there now in its history, or keep both?'
-          : '” is already in this folder, and is not a file, so it cannot be replaced: keep both, or skip this one?'),
+        h('p', {}, '"', h('strong', { text: name }), isFile
+          ? '" is already in this folder. Replace it with the one being uploaded, which keeps what is there now in its history, or keep both?'
+          : '" is already in this folder, and is not a file, so it cannot be replaced: keep both, or skip this one?'),
         left > 0 && h('label', { class: 'check' }, all, `Do the same for every other name taken in this upload (${left} left)`),
       ],
       actions: [
@@ -1788,7 +1788,7 @@ async function runUpload(t) {
         if (t.cancelled) throw new Cancelled();
         if (choice === 'skip') { t.set('skipped'); return; }
         if (choice === 'replace') {
-          if (existing.kind !== 'file') throw new UserError(`“${name}” is a folder here, so a file cannot replace it.`);
+          if (existing.kind !== 'file') throw new UserError(`"${name}" is a folder here, so a file cannot replace it.`);
           replace = existing.revision;
         } else {
           name = await freeName(view, parent, name, batch.cache);
@@ -1896,7 +1896,7 @@ async function openShareDialog(ns, item) {
   const base = `/v1/ns/${enc(ns)}`;
   const box = h('div', { class: 'share' }, loading());
   const isRoot = item.name === undefined || item.name === null;
-  dialog({ title: isRoot ? `Share the folder ${item.display}` : `Share “${item.display}”`, body: box, wide: true });
+  dialog({ title: isRoot ? `Share the folder ${item.display}` : `Share "${item.display}"`, body: box, wide: true });
   const load = async () => {
     const [r, users] = await Promise.all([api.get(`${base}/shares?object=${enc(item.object)}`), getUsers()]);
     box.replaceChildren(...shareSections(base, item, (r && r.shares) || [], users, load));
@@ -2087,7 +2087,7 @@ const FOLDER_ID = /^(?![.-])[A-Za-z0-9._-]{1,64}$/;
 
 function folderIdProblem(id) {
   if (!id) return 'The name on the server cannot be empty.';
-  if (!FOLDER_ID.test(id)) return 'The name on the server is 1 to 64 of the letters a to z, digits, “.”, “_” and “-”, and starts with neither “.” nor “-”.';
+  if (!FOLDER_ID.test(id)) return 'The name on the server is 1 to 64 of the letters a to z, digits, ".", "_" and "-", and starts with neither "." nor "-".';
   return null;
 }
 
@@ -2104,7 +2104,7 @@ const CYRILLIC = {
   щ: 'shch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya', і: 'i', ї: 'yi', є: 'ye', ґ: 'g', ў: 'u',
 };
 
-/** A name on the server made of what a person calls a folder: “Family photos” as family-photos. */
+/** A name on the server made of what a person calls a folder: "Family photos" as family-photos. */
 function folderIdFor(name) {
   let out = '';
   for (const ch of name.normalize('NFC').toLowerCase()) {
@@ -2161,7 +2161,7 @@ function addFolder() {
         h('label', { class: 'field' }, h('span', { text: 'Name' }), nameInput,
           h('span', { class: 'hint', text: 'What you see it called. Yours alone: others see its name on the server, or a name of their own.' })),
         h('label', { class: 'field' }, h('span', { text: 'Name on the server' }), idInput,
-          h('span', { class: 'hint', text: 'What devices, links and other people use: letters a to z, digits, “.”, “_” and “-”. It can be renamed later.' })),
+          h('span', { class: 'hint', text: 'What devices, links and other people use: letters a to z, digits, ".", "_" and "-". It can be renamed later.' })),
         err),
       actions: [h('button', { class: 'btn', type: 'button', onclick: () => d.close() }, 'Cancel'), create],
       onClose: () => resolve(made),
@@ -2214,7 +2214,7 @@ function renderFolder(gen, ns) {
     rename = [
       h('form', { class: 'form-row', onsubmit: submit }, input, button),
       err,
-      h('p', { class: 'hint', text: 'Letters a to z, digits, “.”, “_” and “-”. Renamed, it answers to this name still, so nothing made with it breaks.' }),
+      h('p', { class: 'hint', text: 'Letters a to z, digits, ".", "_" and "-". Renamed, it answers to this name still, so nothing made with it breaks.' }),
     ];
   } else {
     rename = h('p', { class: 'hint', text: 'Only a manager of this folder renames it.' });
@@ -2412,7 +2412,7 @@ function ownNameForm(f, { label = true, onSaved = null } = {}) {
     input.value = f.name || '';
     renderSidebar(parseRoute());
     if (onSaved) onSaved();
-    toast(f.name ? `You see ${f.folder} as “${f.name}” now.` : `You see ${f.folder} by its own name now.`);
+    toast(f.name ? `You see ${f.folder} as "${f.name}" now.` : `You see ${f.folder} by its own name now.`);
   });
   return h('form', { class: 'form-row', onsubmit: save },
     label && h('span', { class: 'folder-id mono', title: 'The folder\'s name, which devices, links and other people use', text: f.folder }),
@@ -2619,7 +2619,7 @@ function renameToken(t, box, reload) {
       try {
         const now = await api.patch(`/v1/tokens/${enc(t.id)}`, { label });
         if (t.current && state.me.token) state.me.token.label = now.label;
-        toast(`Renamed to “${now.label}”.`);
+        toast(`Renamed to "${now.label}".`);
         await reload();
       } catch (e) {
         if (e.status === 401) return;
@@ -2638,16 +2638,16 @@ function renameToken(t, box, reload) {
 async function signOutToken(t, reload) {
   let message;
   if (t.current && t.kind === 'browser') message = 'This browser is signed out at once.';
-  else if (t.current) message = `This browser is signed in as “${t.label}”, by its token: signing it out signs this browser out at once, and whatever else has that token can no longer sync until it is given a new one.`;
-  else if (t.kind === 'browser') message = `“${t.label}” is signed out at its next request.`;
-  else message = `“${t.label}” can no longer reach your folders from its next request, until it signs in again with a new token or code. What it holds stays on it.`;
+  else if (t.current) message = `This browser is signed in as "${t.label}", by its token: signing it out signs this browser out at once, and whatever else has that token can no longer sync until it is given a new one.`;
+  else if (t.kind === 'browser') message = `"${t.label}" is signed out at its next request.`;
+  else message = `"${t.label}" can no longer reach your folders from its next request, until it signs in again with a new token or code. What it holds stays on it.`;
   if (t.current && uploads.busy()) message += ' Uploads still running here stop, and what has not finished is not kept.';
-  const ok = await confirmDialog(t.current ? `Sign out ${thisOne(t)}` : `Sign out “${t.label}”`, message, { ok: 'Sign out', danger: true });
+  const ok = await confirmDialog(t.current ? `Sign out ${thisOne(t)}` : `Sign out "${t.label}"`, message, { ok: 'Sign out', danger: true });
   if (!ok) return;
   await api.del(`/v1/tokens/${enc(t.id)}`);
   if (t.current) uploads.forget();
   if (!t.current) {
-    toast(`“${t.label}” is signed out.`);
+    toast(`"${t.label}" is signed out.`);
     await reload();
     return;
   }
