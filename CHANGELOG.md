@@ -8,7 +8,8 @@
   `x86_64-win7-windows-msvc` target, as the Windows build calls what only Windows 8 and later have and did not start
   there. It is the one-shot CLI and the daemon, with no tray and no Explorer badges, and it updates itself to the
   next such build: the update feed names its platform `windows7-x86_64`, and a copy on Windows 10 or 11 never takes
-  it, nor a copy on Windows 7 the other.
+  it, nor a copy on Windows 7 the other. Windows 7 lists a folder only with the class that also carries short
+  names, refusing the newer one as an invalid parameter (os error 87); the listing falls back to it there.
 
 ## 0.1.45 2026-12-23
 

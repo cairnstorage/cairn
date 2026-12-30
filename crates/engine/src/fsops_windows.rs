@@ -38,7 +38,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetVolumeInformationByHandleW, LockFileEx, ReOpenFile, ReadFile, SetFileInformationByHandle,
     WriteFile, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_END_OF_FILE_INFO, FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO,
+    FILE_END_OF_FILE_INFO, FILE_FULL_DIR_INFO, FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, DeviceIoControl, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED,
@@ -151,6 +151,8 @@ const FILE_STAT_INFORMATION_CLASS: i32 = 68;
 const FILE_BASIC_INFO_CLASS: i32 = 0;
 const FILE_END_OF_FILE_INFO_CLASS: i32 = 6;
 const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
+const FILE_ID_BOTH_DIRECTORY_INFO_CLASS: i32 = 10;
+const FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS: i32 = 11;
 const FILE_FULL_DIRECTORY_INFO_CLASS: i32 = 14;
 const FILE_FULL_DIRECTORY_RESTART_INFO_CLASS: i32 = 15;
 const FILE_ID_EXTD_DIRECTORY_INFO_CLASS: i32 = 19;
@@ -1410,6 +1412,17 @@ impl Dir {
     fn entries(&self) -> io::Result<Vec<(Vec<u8>, u32, u32)>> {
         let mut out = Vec::new();
         let mut buf = vec![0u64; 8192];
+        // Windows 7 has no full-directory class here and refuses it as an invalid parameter; the class
+        // with IDs and short names stands in, its fields up to the name laid out alike.
+        const _: () = assert!(
+            offset_of!(FILE_ID_BOTH_DIR_INFO, FileAttributes)
+                == offset_of!(FILE_FULL_DIR_INFO, FileAttributes)
+                && offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength)
+                    == offset_of!(FILE_FULL_DIR_INFO, FileNameLength)
+                && offset_of!(FILE_ID_BOTH_DIR_INFO, EaSize)
+                    == offset_of!(FILE_FULL_DIR_INFO, EaSize)
+        );
+        let mut both = false;
         let mut class = FILE_FULL_DIRECTORY_RESTART_INFO_CLASS;
         loop {
             // SAFETY: the buffer is aligned and as long as said; the call fills it with entries.
@@ -1426,17 +1439,32 @@ impl Dir {
                 if has_code(&e, &[ERROR_NO_MORE_FILES]) {
                     break;
                 }
+                if class == FILE_FULL_DIRECTORY_RESTART_INFO_CLASS && is_invalid(&e) {
+                    both = true;
+                    class = FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS;
+                    continue;
+                }
                 return Err(e);
             }
-            class = FILE_FULL_DIRECTORY_INFO_CLASS;
+            class = if both {
+                FILE_ID_BOTH_DIRECTORY_INFO_CLASS
+            } else {
+                FILE_FULL_DIRECTORY_INFO_CLASS
+            };
+            let name_offset = if both {
+                offset_of!(FILE_ID_BOTH_DIR_INFO, FileName)
+            } else {
+                offset_of!(FILE_FULL_DIR_INFO, FileName)
+            };
             let base = buf.as_ptr().cast::<u8>();
             let mut at = 0usize;
             loop {
-                // SAFETY: each entry the call wrote starts at an offset it gave, within the buffer.
+                // SAFETY: each entry the call wrote starts at an offset it gave, within the buffer, and
+                // either class's fields up to the name are where FILE_FULL_DIR_INFO has them.
                 let (next, attributes, ea, name) = unsafe {
                     let entry = base.add(at).cast::<FILE_FULL_DIR_INFO>();
                     let len = (*entry).FileNameLength as usize / 2;
-                    let name_at = base.add(at + offset_of!(FILE_FULL_DIR_INFO, FileName));
+                    let name_at = base.add(at + name_offset);
                     let name = std::slice::from_raw_parts(name_at.cast::<u16>(), len).to_vec();
                     (
                         (*entry).NextEntryOffset as usize,
@@ -2103,6 +2131,8 @@ mod tests {
         std::fs::hard_link(path.join("f9"), path.join("dir/again")).unwrap();
         assert_eq!(d.stat(b"f9").unwrap().nlink, 2);
         assert_eq!(find(b"f9").nlink, 1);
+        // On Windows this clears the read-only attribute and nothing else.
+        #[allow(clippy::permissions_set_readonly_false)]
         read_only.set_readonly(false);
         std::fs::set_permissions(path.join("f8"), read_only).unwrap();
         std::fs::remove_dir_all(&path).unwrap();
