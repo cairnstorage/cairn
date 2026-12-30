@@ -14,7 +14,7 @@ use crate::chunks::{ChunkStore, FsChunkStore};
 use crate::meta::MetaStore;
 use crate::repo::{Repo, BACKUP_LOCK};
 use crate::retention::Rule;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use cairn_failpoint::hit;
 use cairn_protocol::{Hash, Manifest, RevisionId};
 use std::collections::{HashMap, HashSet};
@@ -79,7 +79,7 @@ fn stopping(hooks: &Hooks<'_>) -> Result<()> {
 
 /// The data directory's `backup.lock`, taken shared before each batch: a backup holds it exclusively
 /// for its whole run, and no batch removes anything meanwhile.
-struct BackupLock(std::fs::File);
+struct BackupLock(#[cfg_attr(windows, allow(dead_code))] std::fs::File);
 
 impl BackupLock {
     fn open(root: &Path) -> Result<Self> {
@@ -106,7 +106,7 @@ impl BackupLock {
         ));
         hit("server.gc.backup_wait");
         flock(&self.0, FlockOperation::LockShared)
-            .map_err(|e| anyhow!("take {BACKUP_LOCK} shared: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("take {BACKUP_LOCK} shared: {e}"))?;
         Ok(true)
     }
 

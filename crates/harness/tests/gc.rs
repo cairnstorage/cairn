@@ -1481,6 +1481,7 @@ fn a_full_disk_as_a_collection_begins_removes_nothing_and_says_so() {
 
 /// A copy of a store as a backup checks it: its database as it was, and its chunks linked to the live
 /// store's.
+#[cfg(unix)]
 fn backup_copy(sb: &Sandbox, data: &Path) -> PathBuf {
     let copy = sb.path("backup");
     std::fs::create_dir_all(&copy).unwrap();

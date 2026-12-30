@@ -1318,6 +1318,7 @@ fn a_ticket_signs_a_browser_in_once_and_its_session_ends_with_its_token() {
 
     // The key it was signed with is kept, readable by the server alone, so a restart signs nobody out.
     let key = server.data.join("web/session.key");
+    assert!(key.is_file());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
