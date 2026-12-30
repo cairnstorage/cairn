@@ -10,6 +10,31 @@
   next such build: the update feed names its platform `windows7-x86_64`, and a copy on Windows 10 or 11 never takes
   it, nor a copy on Windows 7 the other. Windows 7 lists a folder only with the class that also carries short
   names, refusing the newer one as an invalid parameter (os error 87); the listing falls back to it there.
+- `cairn token --token-file <file>` (or `CAIRN_TOKEN`), run in a root or given `--root`, gives the root another
+  token, where it was changed by editing `.cairn/config.json`. The server is asked with the new token first, and
+  the old one is kept if the new one does not reach the root's folder; a running sync is waited for, up to 10
+  minutes, and the root's daemon takes the new token at a sync it starts at once.
+
+**Changed:**
+
+- On Windows a root's `.cairn`, which holds its token, and the folder of the user's own Cairn state get an ACL of
+  their own when made: full control for the user, SYSTEM and the Administrators, and for no one else, where they
+  inherited one that let every user of the machine read the token (a root at the top of a drive does). A folder
+  with an ACL of its own already keeps it, and a volume that keeps no ACLs (FAT, exFAT) is left as it is. A root
+  made by an earlier build keeps the ACL its `.cairn` has; the user's folder gets its own at the next write to it.
+- A sync pauses as a mass delete only when ten entries or more vanish that are half the tree or more. A tree
+  smaller than that emptied paused, so a folder of two files could not lose one; it is ordinary deletes now,
+  which `cairn deleted` lists to bring back, and a missing mount is still caught by the root's marker.
+- The daemon's `synced to sequence` line and `cairn sync` say `N change(s) came down`: what the server brought
+  and this device made, new content among it. A daemon sync that only took new content or metadata logged no
+  line, as new content is no step; it logs one now.
+
+**Fixed:**
+
+- On Windows a copy joined with the server's (a folder adopted where one is on the server) no longer notes a mode
+  clash that only Windows' reading made: it holds only whether a file can be written, and reads every folder as
+  755 and every writable file as 644. A root that another device described joins this one's copy at its first
+  sync, as an adopted folder does, rather than merging against an empty record.
 
 ## 0.1.45 2026-12-23
 

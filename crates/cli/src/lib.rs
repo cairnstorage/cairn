@@ -193,6 +193,13 @@ enum Command {
         /// or a whole request as JSON, as `{"op":"undelete","ids":["..."]}`.
         request: String,
     },
+    /// Give this root another access token, for when its own is taken back or is to be. The server is
+    /// asked first: a token that does not reach this root's folder leaves the root as it was.
+    Token {
+        /// A file holding the new token. Or set CAIRN_TOKEN.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
     /// The folders on a server a token reaches, and what it may do in each: read, write, or manage,
     /// which is write and also saying who else has access. Each is synced as a root of its own.
     Folders {
@@ -524,8 +531,9 @@ fn print_sync(report: &cairn_engine::SyncReport) -> u8 {
     match &report.outcome {
         SyncOutcome::Synced => {
             outln!(
-                "synced at sequence {}: {} steps applied here, {} commits pushed, {} chunks ({} bytes) uploaded, {} conflict(s)",
-                report.head, report.steps_applied, report.commits, report.chunks_uploaded, report.bytes_uploaded, report.conflicts
+                "synced at sequence {}: {} steps applied here, {} commits pushed, {} chunks ({} bytes) uploaded, {} conflict(s), {} change(s) came down",
+                report.head, report.steps_applied, report.commits, report.chunks_uploaded, report.bytes_uploaded, report.conflicts,
+                report.came_down()
             );
             EXIT_OK
         }
@@ -590,6 +598,9 @@ fn print_view(v: &RootView) {
 
 /// How many of what the daemon's last sync skipped `cairn status` lists.
 const MAX_SKIPS_SHOWN: usize = 20;
+
+/// How long `cairn token` waits for a running sync to end before it gives up, changing nothing.
+const TOKEN_WAIT: Duration = Duration::from_secs(600);
 
 fn print_daemon(s: &cairn_engine::daemon::Status) {
     let state = format!(
@@ -1255,6 +1266,43 @@ fn run_inner() -> Result<u8> {
             } else {
                 EXIT_PARTIAL
             })
+        }
+        Command::Token { token_file } => {
+            let root_path = find_root(cli.root)?;
+            let token = match token_file {
+                Some(f) => {
+                    std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?
+                }
+                None => std::env::var("CAIRN_TOKEN")
+                    .map_err(|_| anyhow!("give --token-file, or set CAIRN_TOKEN"))?,
+            };
+            // A sync holds the root while it runs, and the new token goes in between two.
+            let started = std::time::Instant::now();
+            let mut said = false;
+            let mut root = loop {
+                match Root::open(&root_path) {
+                    Err(e) if e.downcast_ref::<Busy>().is_some() => {
+                        if started.elapsed() >= TOKEN_WAIT {
+                            bail!("a sync has been running here for {} minutes; run this again when it ends. The token was not changed", TOKEN_WAIT.as_secs() / 60);
+                        }
+                        if !said {
+                            errln!("cairn: a sync is running here; waiting for it to end");
+                            said = true;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    r => break r?,
+                }
+            };
+            root.replace_token(&token)
+                .context("the token was not changed")?;
+            drop(root);
+            outln!("the token is replaced: every sync from now on uses the new one");
+            // A daemon that the old token's refusal holds back syncs now, rather than at its next try.
+            if let Ok(Reply::Done) = ask_daemon(&root_path, &Request::SyncNow) {
+                outln!("its daemon syncs now");
+            }
+            Ok(EXIT_OK)
         }
         Command::Pause | Command::Resume => {
             let pause = matches!(cli.command, Command::Pause);

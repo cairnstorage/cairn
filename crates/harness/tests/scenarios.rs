@@ -697,6 +697,77 @@ fn losing_most_of_a_tree_pauses_but_ordinary_deletes_do_not() {
     assert_eq!(a.sync().code, Some(2));
 }
 
+/// A folder a program keeps a file or two in at a time, and empties: its root marker shows it is the
+/// root, not a mount gone, so under the mass-delete measure what is gone is deletes, as by hand, which
+/// reach the other device and `cairn deleted` lists to bring back.
+#[test]
+fn a_small_tree_emptied_is_ordinary_deletes_that_come_back() {
+    let (_sb, _s, a, b) = pair("small-emptied");
+    a.write("message", "1");
+    a.synced();
+    b.synced();
+    std::fs::remove_file(a.path("message")).unwrap();
+    a.synced();
+    b.synced();
+    assert!(!b.exists("message"));
+
+    // Nine entries, all of them: three folders of two files.
+    for i in 0..6 {
+        a.write(&format!("d{}/{i}", i % 3), format!("{i}"));
+    }
+    a.synced();
+    b.synced();
+    for i in 0..3 {
+        std::fs::remove_dir_all(a.path(&format!("d{i}"))).unwrap();
+    }
+    a.synced();
+    b.synced();
+    for i in 0..3 {
+        assert!(!b.exists(&format!("d{i}")));
+    }
+
+    let listed: Vec<serde_json::Value> = b
+        .cairn(&["deleted", "--json"])
+        .expect_ok()
+        .stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect();
+    let mut paths: Vec<&str> = listed.iter().filter_map(|d| d["path"].as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, ["d0", "d1", "d2", "message"], "{listed:#?}");
+    for d in &listed {
+        b.cairn(&["undelete", d["id"].as_str().unwrap()])
+            .expect_ok();
+    }
+    a.synced();
+    assert_eq!(a.read("message"), b"1");
+    assert_eq!(a.read("d1/4"), b"4");
+}
+
+/// Ten entries is the measure: all ten gone pauses, as any larger share of half a tree does.
+#[test]
+fn ten_entries_emptied_still_pause() {
+    let (_sb, _s, a, b) = pair("ten-emptied");
+    for i in 0..10 {
+        a.write(&format!("{i}"), "x");
+    }
+    a.synced();
+    let head = seq(&b.synced());
+    for i in 0..10 {
+        std::fs::remove_file(a.path(&format!("{i}"))).unwrap();
+    }
+    let run = a.sync();
+    assert_eq!(run.code, Some(2), "{}", run.text());
+    assert!(
+        run.stdout.contains("10 of 10 synced entries"),
+        "{}",
+        run.text()
+    );
+    assert_eq!(seq(&b.synced()), head);
+    assert!(b.exists("7"));
+}
+
 // --- Invariant 6: symlinks ---
 
 #[test]

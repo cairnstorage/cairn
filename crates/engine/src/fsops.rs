@@ -26,6 +26,11 @@ fn os(name: &[u8]) -> &Path {
 /// Whether this platform makes symlinks. Every Unix does.
 pub const HOLDS_SYMLINKS: bool = true;
 
+/// The mode a scan here reads of a file or folder stored with `mode`. Unix holds every bit.
+pub fn mode_as_read(_dir: bool, mode: u32) -> u32 {
+    mode
+}
+
 /// Why a name refused for its bytes cannot be held.
 pub const BAD_NAME: &str = "this filesystem refuses this name's bytes";
 

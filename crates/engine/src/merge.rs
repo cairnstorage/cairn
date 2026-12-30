@@ -228,7 +228,9 @@ fn folder_in_git(
 /// owners differ between any two copies and say nothing of anyone's intent: the server's stand, unlogged.
 /// A file's execute bits count as fields of their own, so one only this copy has stays and goes to the
 /// others: whatever kept the copies alike before may have carried no mode, as most sync tools and
-/// archives carry none, and a program without its bit no longer runs.
+/// archives carry none, and a program without its bit no longer runs. A copy whose mode reads here as the
+/// result's does holds nothing else: where the filesystem keeps fewer bits than a mode has (Windows keeps
+/// only whether a file can be written), the rest of what it reads is made up, and no one lost it.
 pub fn join_metadata(
     kind: ObjectKind,
     server: &Metadata,
@@ -241,7 +243,7 @@ pub fn join_metadata(
         // Each where the mode reads the file, as `chmod +x` gives it.
         out.mode |= here.mode & 0o111 & ((out.mode & 0o444) >> 2);
     }
-    if here.mode != out.mode {
+    if here.mode != out.mode && here.mode != read_here(kind, out.mode) {
         notes.push(if out.mode == server.mode {
             format!(
                 "mode: kept {:o} from the server; {whose} had {:o}",
@@ -269,6 +271,15 @@ pub fn join_metadata(
         }
     }
     (out, notes)
+}
+
+/// The mode a scan on this device reads of an object stored with `mode`.
+fn read_here(kind: ObjectKind, mode: u32) -> u32 {
+    match kind {
+        ObjectKind::Dir => crate::fsops::mode_as_read(true, mode),
+        ObjectKind::File => crate::fsops::mode_as_read(false, mode),
+        ObjectKind::Symlink => mode,
+    }
 }
 
 /// New local objects recognised as the server's: same name and content, or two directories.
@@ -749,7 +760,17 @@ fn merge_both(
     } else {
         r.body.content.clone()
     };
-    let (metadata, notes) = merge_metadata(base_meta, &l.stored, &r.body.metadata);
+    // The root another device has described and this one never has: the two copies join, as a folder
+    // adopted at the same path does, rather than merge against the undescribed root's empty record.
+    let joined = id == ObjectId::ROOT
+        && r.rev != RevisionId::ZERO
+        && (input.base.get_live(id)).is_none_or(|n| n.rev == RevisionId::ZERO)
+        && input.shared.get(&id).is_none_or(|s| s.body.is_none());
+    let (metadata, notes) = if joined {
+        join_metadata(r.kind(), &r.body.metadata, &l.stored, "this device")
+    } else {
+        merge_metadata(base_meta, &l.stored, &r.body.metadata)
+    };
     for note in notes {
         plan.reports.push(Report {
             kind: ReportKind::MetadataConflict,
@@ -1099,9 +1120,56 @@ mod tests {
         assert_eq!(mode(ObjectKind::File, 0o755, 0o644).0.mode, 0o755);
         let (m, notes) = mode(ObjectKind::File, 0o664, 0o644);
         assert_eq!(m.mode, 0o664);
+        #[cfg(unix)]
         assert_eq!(notes, ["mode: kept 664 from the server; it had 644"]);
+        // Windows reads every writable file as 644: the copy holds no other mode.
+        #[cfg(windows)]
+        assert!(notes.is_empty(), "{notes:?}");
         // A folder's x is whether it can be entered: the server's stands.
         assert_eq!(mode(ObjectKind::Dir, 0o700, 0o755).0.mode, 0o700);
+    }
+
+    #[test]
+    fn a_join_notes_only_a_mode_this_filesystem_holds() {
+        let mode = |kind, server, here| join_metadata(kind, &meta(server), &meta(here), "it");
+        // Every folder reads as 755 on Windows, and on Unix 755 is a mode someone set.
+        let (m, notes) = mode(ObjectKind::Dir, 0o775, 0o755);
+        assert_eq!(m.mode, 0o775);
+        #[cfg(unix)]
+        assert_eq!(notes, ["mode: kept 775 from the server; it had 755"]);
+        #[cfg(windows)]
+        assert!(notes.is_empty(), "{notes:?}");
+        // A read-only file is held everywhere: the server's writable mode stands, and the copy lost.
+        let (m, notes) = mode(ObjectKind::File, 0o664, 0o444);
+        assert_eq!(m.mode, 0o664);
+        assert_eq!(notes, ["mode: kept 664 from the server; it had 444"]);
+        assert!(mode(ObjectKind::File, 0o444, 0o444).1.is_empty());
+    }
+
+    #[test]
+    fn a_root_another_device_described_joins_this_one_once() {
+        let mut t = T::new();
+        t.remote_set_body(ObjectId::ROOT, Content::Dir, meta(0o775));
+        let root = t.local.get_mut(&ObjectId::ROOT).unwrap();
+        root.stored = meta(0o755);
+        root.apply_from = meta(0o755);
+        let plan = t.run();
+        assert_eq!(plan.target[&ObjectId::ROOT].body.metadata.mode, 0o775);
+        let notes: Vec<&str> = plan.notes.iter().map(|(_, n)| n.as_str()).collect();
+        // Not a clash with the undescribed root's empty record, and nothing on Windows, where every
+        // folder reads as 755.
+        #[cfg(unix)]
+        assert_eq!(
+            notes,
+            ["mode: kept 775 from the server; this device had 755"]
+        );
+        #[cfg(windows)]
+        assert!(notes.is_empty(), "{notes:?}");
+        // The same root once this device has synced it: an ordinary merge, and the device's change wins.
+        t.base = t.remote.clone();
+        let plan = t.run();
+        assert_eq!(plan.target[&ObjectId::ROOT].body.metadata.mode, 0o755);
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
     }
 
     struct T {
@@ -1478,8 +1546,14 @@ mod tests {
         assert_eq!(record(m, "user.both"), Some(b"server's".as_slice()));
         assert_eq!(p.local[&y].apply_from, here, "against what is on disk");
         let notes: Vec<&str> = p.notes.iter().map(|n| n.1.as_str()).collect();
-        assert_eq!(notes.len(), 2, "{notes:?}");
-        assert!(notes.iter().any(|n| n.contains("this device had 644")));
+        #[cfg(unix)]
+        {
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes.iter().any(|n| n.contains("this device had 644")));
+        }
+        // Windows reads every writable file as 644: the server's 664 is no loss there.
+        #[cfg(windows)]
+        assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("this device had mine")));
     }
 

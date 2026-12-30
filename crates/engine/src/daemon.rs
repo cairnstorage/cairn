@@ -1430,7 +1430,8 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
                     ));
                 }
                 let long = started.elapsed() >= tuned("daemon.progress_first_ms", PROGRESS_FIRST);
-                if report.commits > 0 || report.steps_applied > 0 || long {
+                let came = report.came_down();
+                if report.commits > 0 || report.steps_applied > 0 || came > 0 || long {
                     let took = match (&report.whole_because, report.part) {
                         (None, Some((_, took, of))) => {
                             format!(", looked at {took} of {of} entries")
@@ -1449,7 +1450,7 @@ pub fn run(path: &Path, opts: &DaemonOptions, log: &mut dyn FnMut(&str)) -> Resu
                         ),
                     };
                     log(&format!(
-                        "synced to sequence {}: {} steps applied here, {} commits pushed, {} bytes uploaded, {} conflict(s){took}{looked}, in {} round(s), scans {:.1} s{read}, took {}",
+                        "synced to sequence {}: {} steps applied here, {} commits pushed, {} bytes uploaded, {} conflict(s), {came} change(s) came down{took}{looked}, in {} round(s), scans {:.1} s{read}, took {}",
                         report.head, report.steps_applied, report.commits, report.bytes_uploaded, report.conflicts,
                         report.rounds, report.scan_time.as_secs_f64(),
                         cairn_protocol::local::span(started.elapsed().as_secs() as i64)

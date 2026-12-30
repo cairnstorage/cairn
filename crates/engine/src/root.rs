@@ -273,6 +273,30 @@ impl Root {
         })
     }
 
+    /// Another access token for this root, for when its own is taken back or is to be: kept only if
+    /// the server takes it for this root's folder, which is asked first, so a token that cannot reach
+    /// the folder leaves the root as it was. Written as a whole and durably, as init wrote it, while
+    /// this root's lock keeps any sync from writing the old one back.
+    pub fn replace_token(&mut self, token: &str) -> Result<()> {
+        let token = token.trim();
+        if token.is_empty() {
+            bail!("the new token is empty");
+        }
+        let config = Config {
+            token: token.to_string(),
+            ..self.config.clone()
+        };
+        crate::client::Client::new(&config, crate::client::Retries::Short)
+            .context("the server did not take the new token for this root's folder")?;
+        write_private(
+            &self.path.join(name_path(STATE_DIR)),
+            CONFIG,
+            &serde_json::to_vec_pretty(&config)?,
+        )?;
+        self.config = config;
+        Ok(())
+    }
+
     /// The namespace was renamed on the server, which calls it `now`: the configuration says so from
     /// here on, written as a whole and durably, as init wrote it.
     pub fn take_up_folder_name(&mut self, now: &str) -> Result<()> {

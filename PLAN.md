@@ -406,7 +406,8 @@ projects and anything needing faithful metadata.
 
 **Failure handling, where most of the test effort goes:** watchers plus reconcile, durable queues,
 files changing during a read, disk full, interrupted upgrades, and a missing mount (each root carries
-an ID marker; if it has gone, or an unusual share of the tree vanishes, sync pauses and asks). A path
+an ID marker; if it has gone, or ten entries or more vanish that are half the tree or more, sync pauses
+and asks). A path
 the system refuses this device, to read or to write (an access list, another program holding it, a program
 that guards files, a failing disk: told by the kind of error, never by which program, Windows' codes for a
 file blocked or removed as a threat among them), is held as it was: no delete, no revision, nothing of it

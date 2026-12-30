@@ -59,6 +59,18 @@ impl<T: AsHandle> AsFd for T {
 /// a choice between a file and a directory link that a Unix target does not make.
 pub const HOLDS_SYMLINKS: bool = false;
 
+/// The mode a scan here reads of a file or folder stored with `mode`: only a file's write bits are held,
+/// as the read-only attribute, and the rest is what every scan here makes up.
+pub fn mode_as_read(dir: bool, mode: u32) -> u32 {
+    if dir {
+        mode_of(FileType::Directory, 0)
+    } else if mode & 0o222 == 0 {
+        mode_of(FileType::RegularFile, ATTR_READONLY)
+    } else {
+        mode_of(FileType::RegularFile, 0)
+    }
+}
+
 /// Why a name refused for its bytes cannot be held, when nothing more precise is known.
 pub const BAD_NAME: &str = "Windows programs cannot open this name";
 
@@ -843,14 +855,148 @@ pub fn try_lock(file: &std::fs::File) -> io::Result<bool> {
     }
 }
 
-/// The files that hold the token live where the user put the root. Making them private to the user
-/// is the folder's ACL's work on Windows, not a mode's.
+/// The files that hold the token are made in a folder `make_private_dir` gave an ACL of its own,
+/// which they inherit: a file's mode has nothing to add on Windows.
 pub fn private_file(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
     opts
 }
 
-pub fn make_private_dir(_: &Path) -> io::Result<()> {
-    Ok(())
+/// Gives a folder an ACL of its own, which what is made in it inherits: full control for this user,
+/// SYSTEM and the Administrators, and for no one else, where it would inherit one that lets every user
+/// of the machine read it (a folder at the top of a drive does). A folder that has an ACL of its own
+/// already keeps it, whoever set it, so this costs one read once done; a volume that keeps no ACLs
+/// (FAT, exFAT) has none to set.
+pub fn make_private_dir(path: &Path) -> io::Result<()> {
+    if !keeps_acls(path)? || dacl_protected(path)? {
+        return Ok(());
+    }
+    let user = crate::control::user_sid()?;
+    set_own_dacl(
+        path,
+        &format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+    )
+}
+
+/// Sets the DACL that `sddl` spells as the folder's own, in place of what it inherits, and hands its
+/// inheritable entries down to what is in it.
+fn set_own_dacl(path: &Path, sddl: &str) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    let sddl: Vec<u16> = OsStr::new(sddl).encode_wide().chain(Some(0)).collect();
+    let name = wide_path(path);
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: both strings are terminated; the descriptor is freed with LocalFree once its DACL, which
+    // points into it, has been set.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(last_error());
+        }
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let r = if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0 {
+            Err(last_error())
+        } else {
+            match SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            ) {
+                0 => Ok(()),
+                e => Err(io::Error::from_raw_os_error(e as i32)),
+            }
+        };
+        LocalFree(sd as _);
+        r
+    }
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// Whether the folder at `path` has an ACL of its own rather than only what it inherits.
+fn dacl_protected(path: &Path) -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorControl, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED,
+    };
+    let name = wide_path(path);
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: the name is terminated; the descriptor is freed with LocalFree, and the DACL, which
+    // points into it, is not read.
+    unsafe {
+        let e = GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        if e != 0 {
+            return Err(io::Error::from_raw_os_error(e as i32));
+        }
+        let (mut control, mut revision) = (0u16, 0u32);
+        let r = if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0 {
+            Err(last_error())
+        } else {
+            Ok(control & SE_DACL_PROTECTED != 0)
+        };
+        LocalFree(sd as _);
+        r
+    }
+}
+
+/// Whether the volume `path` is on keeps ACLs: NTFS and ReFS do, FAT and exFAT do not.
+fn keeps_acls(path: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let handle = OwnedFd::from(file);
+    let mut flags = 0u32;
+    // SAFETY: only the flags are asked for, into a u32 this holds.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            raw(handle.as_handle()),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error());
+    }
+    Ok(flags & FILE_PERSISTENT_ACLS != 0)
 }
 
 pub fn sync_dir_path(path: &Path) -> io::Result<()> {
@@ -1850,6 +1996,83 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let d = Dir::open_root(&dir).unwrap();
         (dir, d)
+    }
+
+    /// The DACL at `path`, as SDDL.
+    fn dacl_text(path: &Path) -> String {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        };
+        use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+        let name = wide_path(path);
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: the name is terminated; both buffers are freed with LocalFree once read.
+        unsafe {
+            let e = GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            assert_eq!(e, 0, "{}", path.display());
+            let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                &mut len,
+            );
+            assert!(ok != 0, "{}", path.display());
+            let mut n = 0;
+            while *text.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text as _);
+            LocalFree(sd as _);
+            s
+        }
+    }
+
+    #[test]
+    fn a_private_folder_shuts_out_other_users_and_one_with_an_acl_of_its_own_keeps_it() {
+        let (dir, d) = temp_root();
+        drop(d);
+        let user = crate::control::user_sid().unwrap();
+        // A folder that lets every user read what is in it, as one at the top of a drive does.
+        set_own_dacl(&dir, &format!("D:P(A;OICI;FA;;;{user})(A;OICI;FR;;;BU)")).unwrap();
+        make_private_dir(&dir).unwrap();
+        assert!(dacl_text(&dir).contains(";;;BU)"), "{}", dacl_text(&dir));
+
+        let state = dir.join(".cairn");
+        std::fs::create_dir(&state).unwrap();
+        assert!(dacl_text(&state).contains(";;;BU)"), "inherited");
+        make_private_dir(&state).unwrap();
+        make_private_dir(&state).unwrap();
+        std::fs::write(state.join("config.json"), b"{}").unwrap();
+        for p in [state.clone(), state.join("config.json")] {
+            let t = dacl_text(&p);
+            for other in [";;;BU)", ";;;WD)", ";;;AU)"] {
+                assert!(!t.contains(other), "{}: {t}", p.display());
+            }
+            assert!(
+                t.contains(";;;SY)") && t.contains(";;;BA)"),
+                "{}: {t}",
+                p.display()
+            );
+        }
+        assert!(dacl_text(&state).starts_with("D:P"));
+        assert_eq!(std::fs::read(state.join("config.json")).unwrap(), b"{}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

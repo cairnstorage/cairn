@@ -122,6 +122,82 @@ fn each_user_reaches_only_the_folders_given_it() {
 }
 
 #[test]
+fn a_root_takes_a_new_token_that_reaches_its_folder_and_keeps_its_own_for_one_that_does_not() {
+    let sb = Sandbox::on_disk("accounts-token");
+    let mut server = Server::start(sb.path("data"));
+    let alice = server.user("alice");
+    let bob = server.user("bob");
+    for user in ["alice", "bob"] {
+        server
+            .admin(&["folder", "add", user, "--manager", user])
+            .expect_ok();
+    }
+    let b = Device::as_user(&sb, &server, "b", &bob, "bob");
+    b.write("before", "synced");
+    b.synced();
+    let config = b.path(".cairn/config.json");
+    let token_in = || -> String {
+        let c: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        c["token"].as_str().unwrap().to_string()
+    };
+    let old = token_in();
+
+    // Taken back: the root is refused, and what it holds stays.
+    server
+        .admin(&["token", "remove", &token_of(&server, "bob")])
+        .expect_ok();
+    b.write("later", "kept");
+    assert!(!b.sync().ok());
+
+    // A token that does not reach this root's folder, an empty one, or none at all, changes nothing.
+    let empty = sb.path("empty.token");
+    std::fs::write(&empty, "\n").unwrap();
+    for file in [&alice, &empty, &sb.path("missing.token")] {
+        let run = b.cairn(&["token", "--token-file", file.to_str().unwrap()]);
+        assert!(!run.ok(), "{}", run.text());
+        assert!(
+            run.text().contains("not changed") || run.text().contains("read "),
+            "{}",
+            run.text()
+        );
+        assert_eq!(token_in(), old);
+    }
+    let run = b.cairn_env(&["token"], &[("CAIRN_TOKEN", "")]);
+    assert!(!run.ok(), "{}", run.text());
+    assert_eq!(token_in(), old);
+
+    // Another of his own is taken, and the root syncs with it what waited.
+    let again = sb.path("bob-again.token");
+    server
+        .admin(&[
+            "token",
+            "add",
+            "bob",
+            "--label",
+            "b",
+            "--token-file",
+            again.to_str().unwrap(),
+        ])
+        .expect_ok();
+    let run = b
+        .cairn(&["token", "--token-file", again.to_str().unwrap()])
+        .expect_ok();
+    assert!(
+        run.stdout.contains("the token is replaced"),
+        "{}",
+        run.text()
+    );
+    assert_eq!(token_in(), std::fs::read_to_string(&again).unwrap().trim());
+    b.synced();
+    let b2 = Device::as_user(&sb, &server, "b2", &again, "bob");
+    b2.synced();
+    assert_eq!(b2.read("later"), b"kept");
+    assert_eq!(b2.read("before"), b"synced");
+    server.fsck();
+}
+
+#[test]
 fn a_reader_gets_everything_and_what_it_changes_stays_with_it() {
     let sb = Sandbox::on_disk("accounts-reader");
     let mut server = Server::start(sb.path("data"));

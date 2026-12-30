@@ -247,6 +247,34 @@ fn every_kind_of_change_reaches_the_other_device_by_itself() {
     wait_gone(&db, b.path("came"));
 }
 
+/// A daemon that takes a file's new content and nothing else says so in its log. New content is no
+/// step, and the line was written only for steps and commits, so a device that only received looked as
+/// though it had done nothing.
+#[test]
+fn a_daemon_that_takes_new_content_alone_logs_it() {
+    let (_sb, _s, a, b) = pair("d-came-down");
+    a.write("note.txt", "one");
+    a.synced();
+    let db = Daemon::events_only(&b);
+    wait_file(&db, b.path("note.txt"), b"one");
+    db.wait_rest();
+    let before = db.log().matches("synced to sequence").count();
+
+    a.write("note.txt", "two, and longer");
+    a.synced();
+    wait_file(&db, b.path("note.txt"), b"two, and longer");
+    let log = db.log.clone();
+    wait_for("a line for the content that came down", &log, || {
+        (db.log().lines())
+            .filter(|l| l.contains("synced to sequence"))
+            .skip(before)
+            .any(|l| {
+                l.contains(" 0 steps applied here, 0 commits")
+                    && l.contains(" 0 conflict(s), 1 change(s) came down")
+            })
+    });
+}
+
 /// The acceptance scenario, with the daemons doing it: one machine at a time.
 #[test]
 fn a_git_working_tree_stays_clean_with_daemons_running() {

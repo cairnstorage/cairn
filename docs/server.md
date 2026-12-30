@@ -39,6 +39,7 @@ cairn-server folder rename team crew --data ~/cairn-data   # with the server sto
 # On a device: each folder is a root of its own
 cairn folders --server https://cairn.example --token-file bob.token
 cairn init --server https://cairn.example --token-file bob.token --folder team ~/Team
+cairn token --token-file bob-laptop.token          # this root's token replaced, if the server takes it
 cairn access                                     # who has access to this root's folder
 cairn access grant carol write                   # a manager shares it; nobody else can
 ```
@@ -48,6 +49,11 @@ an edit, a new file or a rename stays as it is, listed by every sync as `read-on
 back from the server; where the server changes something also changed there, both stay, the server's at the name.
 Moved out of the root, a change is kept and the server's version comes back; once the user may write, what was held
 back goes up like any change. `cairn log` says which user made each commit.
+
+A root keeps its token in `.cairn/config.json`. Before a token is removed on the server, give each root that uses it
+another with `cairn token`, run in the root or given `--root`: it asks the server with the new token first, keeps
+the old one if that does not reach the root's folder, and waits for a running sync to end; the daemon takes the new
+one at its next sync, which it starts at once.
 
 ## The web interface
 

@@ -536,6 +536,10 @@ fn sid_name(sid: &str) -> String {
     }
 }
 
+/// This process's user, as `S-1-5-...`: whom a private folder is kept for.
+#[cfg(windows)]
+pub(crate) use pipe::user_sid;
+
 #[cfg(windows)]
 mod pipe {
     //! A named pipe that only this user may open, served and read with overlapped I/O, so that every
@@ -749,7 +753,7 @@ mod pipe {
     }
 
     /// This process's user, as `S-1-5-...`.
-    fn user_sid() -> io::Result<String> {
+    pub(crate) fn user_sid() -> io::Result<String> {
         // SAFETY: a pseudo-handle, not to be closed.
         token_user(unsafe { GetCurrentProcess() })
     }

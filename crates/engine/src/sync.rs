@@ -260,6 +260,15 @@ impl SyncReport {
             exclusions: None,
         }
     }
+
+    /// The changes the server brought here and this device made: files and folders placed, new content,
+    /// metadata, moves, removals and the copies kept of conflicts. A file whose content alone is new is
+    /// no step, so `steps_applied` does not count it, and this does.
+    pub fn came_down(&self) -> usize {
+        (self.activity.iter())
+            .filter(|a| a.direction == Direction::Down)
+            .count()
+    }
 }
 
 fn unheld_skip(remote: &Tree, u: &crate::selection::Unheld) -> Skip {
@@ -837,11 +846,15 @@ pub struct Hold {
     pub overridable: bool,
 }
 
-/// An empty or largely vanished tree is not a mass delete until a person says so (invariant 5). Nor
-/// is one the system mostly refuses to this device synced at all: what it refuses is held as it was,
-/// never a delete, but a tree that is mostly that is a disk failing or a folder closed to this user,
-/// for a person to see before anything goes either way. `outside` counts what a round that takes part
-/// of the tree found where it was and left out: live on both sides, and here.
+/// An empty or largely vanished tree is not a mass delete until a person says so (invariant 5): at
+/// least `MASS_DELETE_MIN` entries gone, half the tree or more. A missing mount at the root is the root
+/// marker's to catch, before this runs, so a smaller tree emptied is what a person or a program did to
+/// it, ordinary deletes that `cairn deleted` lists to bring back: a folder that a program keeps one or
+/// two files in at a time, and empties, syncs as it is. Nor is one the system mostly refuses to this
+/// device synced at all: what it refuses is held as it was, never a delete, but a tree that is mostly
+/// that is a disk failing or a folder closed to this user, for a person to see before anything goes
+/// either way. `outside` counts what a round that takes part of the tree found where it was and left
+/// out: live on both sides, and here.
 fn check_vanished(
     base: &Tree,
     remote: &Tree,
@@ -866,10 +879,10 @@ fn check_vanished(
             unread += 1;
         }
     }
-    let most = |n: usize| (live > 0 && n == live) || (n >= MASS_DELETE_MIN && n * 2 >= live);
-    // Not all of a small tree, as for what vanished: one file refused in a tree of one is that file's
-    // report, and it is held whatever the count.
-    if unread >= MASS_DELETE_MIN && unread * 2 >= live {
+    let most = |n: usize| n >= MASS_DELETE_MIN && n * 2 >= live;
+    // The same measure for what is refused: one file refused in a tree of one is that file's report,
+    // and it is held whatever the count.
+    if most(unread) {
         return Some(Hold {
             why: format!(
                 "{unread} of {live} synced entries here cannot be read: the system refuses them to this device, \
